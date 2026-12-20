@@ -91,3 +91,94 @@ pub enum VaultError {
     #[error("CBOR deserialization failed: {0}")]
     DeserializationFailed(String),
 }
+
+/// Typed errors produced by P2P networking, signed envelopes, pairing, and key wrapping.
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("unsupported envelope version: {0}")]
+    UnsupportedEnvelopeVersion(u8),
+
+    #[error("invalid Ed25519 signature or public key")]
+    InvalidSignature,
+
+    #[error("envelope timestamp outside allowed replay window")]
+    TimestampOutOfWindow,
+
+    #[error("replayed message nonce rejected")]
+    ReplayDetected,
+
+    #[error("unexpected sender public key")]
+    UnexpectedSender,
+
+    #[error("invalid invite ticket version: {0}")]
+    UnsupportedTicketVersion(u8),
+
+    #[error("invalid invite URI: {0}")]
+    InvalidInviteUri(&'static str),
+
+    #[error("invite ticket has expired")]
+    InviteExpired,
+
+    #[error("base64url decoding failed: {0}")]
+    Base64Decode(String),
+
+    #[error("CBOR serialization failed: {0}")]
+    SerializationFailed(String),
+
+    #[error("CBOR deserialization failed: {0}")]
+    DeserializationFailed(String),
+
+    #[error("SPAKE2 session has expired (5 minute limit)")]
+    SessionExpired,
+
+    #[error("SPAKE2 session has been permanently terminated")]
+    SessionTerminated,
+
+    #[error("SPAKE2 exchange failed")]
+    Spake2Failed,
+
+    #[error("SPAKE2 confirmation MAC verification failed; session terminated")]
+    InvalidConfirmationMac,
+
+    #[error("SPAKE2 invalid state transition: {0}")]
+    InvalidSessionState(&'static str),
+
+    #[error("failed to wrap or unwrap peer file key")]
+    KeyUnwrapFailed,
+
+    #[error("metadata encryption or decryption failed")]
+    MetadataCryptoFailed,
+
+    #[error("contact store is invalid or corrupted: {0}")]
+    ContactStoreCorrupted(&'static str),
+
+    #[error("contact not found")]
+    ContactNotFound,
+
+    #[error("offer not found")]
+    OfferNotFound,
+
+    #[error("invalid transfer state transition: {0}")]
+    InvalidStateTransition(&'static str),
+
+    #[error("frame exceeds maximum allowed size")]
+    FrameTooLarge,
+
+    #[error("peer address invalid: {0}")]
+    InvalidPeerAddress(String),
+
+    #[error("hash mismatch after blob download")]
+    BlobHashMismatch,
+
+    #[error("iroh transport or blob error: {0}")]
+    Transport(String),
+}

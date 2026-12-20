@@ -9,5 +9,9 @@ name = "p2pvault-cli"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+clap.workspace = true
 core_rust = { path = "../core_rust" }
 hex.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+uuid.workspace = true
