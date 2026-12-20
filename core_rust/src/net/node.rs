@@ -30,15 +30,17 @@ use crate::net::envelope::{
     TransferStatusUpdatePayload, WireTransferStatus,
 };
 use crate::net::groups::{
-    open_group_gossip, seal_group_gossip, unwrap_group_offer_key, GroupFileOfferPayload,
-    GroupGossipEnvelope, GroupGossipPayload, GroupSeederAnnounce, GroupState, GroupStore,
-    SeederInfo,
+    add_member_and_rotate, create_group as create_group_state, open_group_gossip,
+    remove_member_and_rotate, seal_group_gossip, unwrap_group_offer_key, GroupFileOfferPayload,
+    GroupGossipEnvelope, GroupGossipPayload, GroupMember, GroupRole, GroupSeederAnnounce,
+    GroupState, GroupStore, SeederInfo,
 };
 use crate::net::key_wrap::{unwrap_file_key_for_peer, wrap_file_key_for_peer};
 use crate::net::pairing::{InviteTicket, DEFAULT_INVITE_TTL_SECS};
+use crate::net::wakeup::{open_wakeup_push, WakeUpPayload};
 use crate::vault::{
-    decrypt_to_writer, encrypt_file, hash_blob, unwrap_file_key, wrap_file_key, TransferStatus,
-    VaultBlobReader, VaultMetadataStore, VaultRecord, FILE_ID_LEN,
+    decrypt_to_writer, encrypt_file, hash_blob, unwrap_file_key, wrap_file_key, FileCategory,
+    MetadataQuery, TransferStatus, VaultBlobReader, VaultMetadataStore, VaultRecord, FILE_ID_LEN,
 };
 
 /// Custom QUIC ALPN protocol identifier for authenticated P2PVault control envelopes.
@@ -1488,6 +1490,207 @@ impl P2pNode {
     pub async fn list_contacts(&self) -> Vec<ContactRecord> {
         let guard = self.state.lock().await;
         guard.contacts.list_all().into_iter().cloned().collect()
+    }
+
+    /// Returns a single paired contact by `node_id`.
+    pub async fn get_contact(&self, node_id: &[u8; 32]) -> Option<ContactRecord> {
+        let guard = self.state.lock().await;
+        guard.contacts.get(node_id).cloned()
+    }
+
+    /// Adds or updates a paired contact (e.g. after SPAKE2 verification) and persists it.
+    pub async fn upsert_contact(&self, contact: ContactRecord) -> Result<(), NetError> {
+        self.register_peer_addr(
+            contact.node_id,
+            &contact.direct_addrs,
+            contact.relay_url.as_deref(),
+        )?;
+        let mut guard = self.state.lock().await;
+        guard.contacts.upsert(contact);
+        guard.contacts.save(&self.keys.vault_db_key)?;
+        Ok(())
+    }
+
+    /// Removes a paired contact and persists the updated `ContactStore`.
+    pub async fn remove_contact(&self, node_id: &[u8; 32]) -> Result<(), NetError> {
+        let mut guard = self.state.lock().await;
+        guard.contacts.remove(node_id).ok_or(NetError::ContactNotFound)?;
+        guard.contacts.save(&self.keys.vault_db_key)?;
+        Ok(())
+    }
+
+    /// Creates a new epoch-1 group from paired contacts and persists it in `GroupStore`.
+    pub async fn create_group_from_contacts(
+        &self,
+        name: impl Into<String>,
+        member_node_ids: &[[u8; 32]],
+    ) -> Result<GroupState, NetError> {
+        let admin_member = GroupMember {
+            node_id: self.node_id(),
+            sign_pubkey: self.sign_pubkey(),
+            dh_pubkey: self.dh_pubkey(),
+            label: "Me".to_string(),
+            role: GroupRole::Admin,
+        };
+        let initial_members = {
+            let guard = self.state.lock().await;
+            let mut out = Vec::with_capacity(member_node_ids.len());
+            for id in member_node_ids {
+                if id == &self.node_id() {
+                    continue;
+                }
+                let c = guard.contacts.get(id).ok_or(NetError::ContactNotFound)?;
+                out.push(GroupMember {
+                    node_id: c.node_id,
+                    sign_pubkey: c.sign_pubkey,
+                    dh_pubkey: c.dh_pubkey,
+                    label: c.label.clone(),
+                    role: GroupRole::Member,
+                });
+            }
+            out
+        };
+
+        let (state, _ctrl) = create_group_state(
+            &self.keys.node_sign_key,
+            admin_member,
+            name,
+            initial_members,
+            now_unix_s(),
+        )?;
+        self.register_group(state.clone()).await?;
+        Ok(state)
+    }
+
+    /// Adds a paired contact to an existing group (admin only), rotating epoch and `GroupTopicKey`.
+    pub async fn add_member_to_group(
+        &self,
+        group_id: &[u8; 32],
+        node_id: &[u8; 32],
+    ) -> Result<GroupState, NetError> {
+        let mut guard = self.state.lock().await;
+        let contact = guard
+            .contacts
+            .get(node_id)
+            .cloned()
+            .ok_or(NetError::ContactNotFound)?;
+        let group = guard
+            .groups
+            .get(group_id)
+            .cloned()
+            .ok_or(NetError::GroupNotFound)?;
+        let mut updated = group;
+        let new_member = GroupMember {
+            node_id: contact.node_id,
+            sign_pubkey: contact.sign_pubkey,
+            dh_pubkey: contact.dh_pubkey,
+            label: contact.label,
+            role: GroupRole::Member,
+        };
+        let _ctrl = add_member_and_rotate(
+            &mut updated,
+            &self.keys.node_sign_key,
+            new_member,
+            now_unix_s(),
+        )?;
+        guard.groups.upsert(updated.clone());
+        guard.groups.save(&self.keys.vault_db_key)?;
+        Ok(updated)
+    }
+
+    /// Removes a member from an existing group (admin only), mandatorily rotating epoch and `GroupTopicKey`.
+    pub async fn remove_member_from_group(
+        &self,
+        group_id: &[u8; 32],
+        node_id: &[u8; 32],
+    ) -> Result<GroupState, NetError> {
+        let mut guard = self.state.lock().await;
+        let mut updated = guard
+            .groups
+            .get(group_id)
+            .cloned()
+            .ok_or(NetError::GroupNotFound)?;
+        let _ctrl = remove_member_and_rotate(
+            &mut updated,
+            &self.keys.node_sign_key,
+            node_id,
+            now_unix_s(),
+        )?;
+        guard.groups.upsert(updated.clone());
+        guard.groups.save(&self.keys.vault_db_key)?;
+        Ok(updated)
+    }
+
+    /// Returns `true` if `file_id` corresponds to a tracked incoming group offer.
+    pub async fn is_incoming_group_offer(&self, file_id: &[u8; FILE_ID_LEN]) -> bool {
+        let guard = self.state.lock().await;
+        guard.incoming_group_offers.contains_key(file_id)
+    }
+
+    /// Queries encrypted vault metadata records using optional text, category, and group filters.
+    pub async fn list_vault_records(
+        &self,
+        text: Option<&str>,
+        category: Option<FileCategory>,
+        group_id: Option<[u8; 32]>,
+    ) -> Vec<VaultRecord> {
+        let guard = self.state.lock().await;
+        let query = MetadataQuery {
+            text,
+            category,
+            group_id,
+            ..MetadataQuery::default()
+        };
+        guard.metadata.search(&query).into_iter().cloned().collect()
+    }
+
+    /// Looks up a single encrypted vault metadata record by `file_id`.
+    pub async fn get_vault_record(&self, file_id: &[u8; FILE_ID_LEN]) -> Option<VaultRecord> {
+        let guard = self.state.lock().await;
+        guard.metadata.get(file_id).cloned()
+    }
+
+    /// Opens an authenticated random-access `.vaultblob` reader for `file_id`.
+    pub async fn open_vault_reader(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+    ) -> Result<VaultBlobReader, NetError> {
+        let (blob_rel, wrapped_key) = {
+            let guard = self.state.lock().await;
+            let rec = guard.metadata.get(file_id).ok_or(NetError::OfferNotFound)?;
+            (rec.blob_path_rel.clone(), rec.wrapped_file_key.clone())
+        };
+        let file_key = unwrap_file_key(&self.keys.local_wrap_key, file_id, &wrapped_key)?;
+        let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
+        let blob_path = state_dir.join(blob_rel);
+        Ok(VaultBlobReader::open(&blob_path, file_key)?)
+    }
+
+    /// Reads and Poly1305-authenticates up to `len` plaintext bytes from `file_id` at `offset` (O(1)).
+    pub async fn read_vault_chunk(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        let reader = self.open_vault_reader(file_id).await?;
+        Ok(reader.read_at(offset, len)?)
+    }
+
+    /// Returns the authenticated plaintext size of a stored vault file.
+    pub async fn get_vault_file_size(&self, file_id: &[u8; FILE_ID_LEN]) -> Result<u64, NetError> {
+        let reader = self.open_vault_reader(file_id).await?;
+        Ok(reader.plaintext_size())
+    }
+
+    /// Decrypts a received 256-byte `WakeUpPush` packet using this node's `NodeDhKey`.
+    pub fn decrypt_wakeup_packet(&self, packet: &[u8]) -> Result<WakeUpPayload, NetError> {
+        open_wakeup_push(packet, &self.keys.node_dh_key)
+    }
+
+    /// Returns the symmetric `VaultDbKey` reference for encrypting local profile state.
+    pub fn vault_db_key(&self) -> &crate::crypto::SymmetricKey {
+        &self.keys.vault_db_key
     }
 
     /// Returns the filesystem path of the local `.vaultblob` for a stored `file_id`, if any.

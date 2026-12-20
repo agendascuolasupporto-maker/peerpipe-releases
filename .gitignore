@@ -22,6 +22,7 @@ app_flutter/android/local.properties
 app_flutter/android/app/debug/
 app_flutter/android/app/profile/
 app_flutter/android/app/release/
+app_flutter/android/app/src/main/jniLibs/
 *.jks
 *.keystore
 

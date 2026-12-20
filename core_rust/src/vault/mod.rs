@@ -1,6 +1,7 @@
 pub mod blob;
 pub mod format;
 pub mod metadata;
+pub mod opaque;
 
 pub use blob::{decrypt_to_writer, encrypt_file, encrypt_stream, hash_blob, VaultBlobReader};
 pub use format::{
@@ -12,3 +13,4 @@ pub use metadata::{
     unwrap_file_key, wrap_file_key, FileCategory, MetadataQuery, TransferStatus,
     VaultMetadataStore, VaultRecord, WrappedKey, METADATA_MAGIC, METADATA_VERSION,
 };
+pub use opaque::validate_opaque_hex_id;

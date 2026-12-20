@@ -1,0 +1,167 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:p2pvault_app/core/models.dart';
+import 'package:p2pvault_app/core/native_channel.dart';
+import 'package:p2pvault_app/core/vault_controller.dart';
+import 'package:p2pvault_app/core/vault_service.dart';
+import 'package:p2pvault_app/main.dart';
+
+void main() {
+  const nativeChannel = MethodChannel('com.p2pvault/native');
+
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(nativeChannel, (MethodCall call) async {
+      switch (call.method) {
+        case 'checkWinFspAvailable':
+          return true;
+        default:
+          return null;
+      }
+    });
+  });
+
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(nativeChannel, null);
+  });
+
+  Future<VaultController> createTestController() async {
+    final bridge = LocalStateVaultBridgeService(seedDemoData: true);
+    final native = NativeChannelService();
+    final controller = VaultController(bridge: bridge, nativeChannel: native);
+    await controller.bootstrap();
+    return controller;
+  }
+
+  testWidgets('Onboarding creates vault and opens mobile adaptive layout', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 932);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = await createTestController();
+    addTearDown(() {
+      controller.dispose();
+      controller.bridge.dispose();
+      controller.nativeChannel.dispose();
+    });
+
+    await tester.pumpWidget(P2PVaultApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Benvenuto in P2PVault'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('onboarding_nickname_field')),
+      'Pixel Test',
+    );
+    await tester.tap(find.byKey(const Key('create_vault_button')));
+    await tester.pumpAndSettle();
+
+    expect(controller.isUnlocked, isTrue);
+    expect(find.byKey(const Key('mobile_bottom_nav')), findsOneWidget);
+    expect(find.byKey(const Key('desktop_sidebar')), findsNothing);
+    expect(find.text('Esplora Vault'), findsOneWidget);
+    expect(find.text('copertina_evento.png'), findsOneWidget);
+  });
+
+  testWidgets('Desktop layout shows sidebar, supports filters and Accept/Reject flow', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = await createTestController();
+    addTearDown(() {
+      controller.dispose();
+      controller.bridge.dispose();
+      controller.nativeChannel.dispose();
+    });
+
+    await controller.createVault(
+      nickname: 'Workstation',
+      offlineMode: true,
+    );
+
+    await tester.pumpWidget(P2PVaultApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('desktop_sidebar')), findsOneWidget);
+    expect(find.byKey(const Key('mobile_bottom_nav')), findsNothing);
+
+    // Filter Vault Explorer by Image category
+    await tester.tap(find.byKey(const Key('category_chip_image')));
+    await tester.pumpAndSettle();
+    expect(find.text('copertina_evento.png'), findsOneWidget);
+    expect(find.text('demo_prototipo.mp4'), findsNothing);
+
+    // Reset filter and search
+    await tester.tap(find.byKey(const Key('category_chip_all')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('vault_search_field')),
+      'specifica',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('specifica_architettura.pdf'), findsOneWidget);
+    expect(find.text('copertina_evento.png'), findsNothing);
+
+    // Navigate to Transfers and verify Standby Accept flow
+    await tester.tap(find.text('Trasferimenti'));
+    await tester.pumpAndSettle();
+
+    final pending = controller.transfers
+        .firstWhere((t) => t.status == TransferStatus.standby);
+    expect(find.text(pending.displayName), findsOneWidget);
+
+    await tester.tap(find.byKey(Key('accept_transfer_${pending.fileIdHex}')));
+    await tester.pumpAndSettle();
+
+    final updated = controller.transfers
+        .firstWhere((t) => t.fileIdHex == pending.fileIdHex);
+    expect(updated.status, TransferStatus.seeding);
+  });
+
+  testWidgets('Reject transfer marks offer rejected without adding to vault', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = await createTestController();
+    addTearDown(() {
+      controller.dispose();
+      controller.bridge.dispose();
+      controller.nativeChannel.dispose();
+    });
+
+    await controller.createVault(
+      nickname: 'Desktop',
+      offlineMode: true,
+    );
+    controller.setSelectedTab(1);
+
+    await tester.pumpWidget(P2PVaultApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final pending = controller.transfers
+        .firstWhere((t) => t.status == TransferStatus.standby);
+    final vaultCountBefore = controller.vaultFiles.length;
+
+    await tester.tap(find.byKey(Key('reject_transfer_${pending.fileIdHex}')));
+    await tester.pumpAndSettle();
+
+    final updated = controller.transfers
+        .firstWhere((t) => t.fileIdHex == pending.fileIdHex);
+    expect(updated.status, TransferStatus.rejected);
+    expect(controller.vaultFiles.length, vaultCountBefore);
+  });
+}

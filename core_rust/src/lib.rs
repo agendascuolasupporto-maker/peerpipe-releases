@@ -1,5 +1,8 @@
+mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be accurate, and you can change it according to your needs. */
+pub mod api;
 pub mod crypto;
 pub mod error;
+pub mod ffi;
 pub mod net;
 pub mod vault;
 
@@ -16,6 +19,6 @@ pub use net::{
     WrappedKeyEnvelope, WAKEUP_PUSH_SIZE,
 };
 pub use vault::{
-    encrypt_file, encrypt_stream, hash_blob, FileCategory, MetadataQuery, TransferStatus,
-    VaultBlobHeader, VaultBlobReader, VaultMetadataStore, VaultRecord, WrappedKey,
+    encrypt_file, encrypt_stream, hash_blob, validate_opaque_hex_id, FileCategory, MetadataQuery,
+    TransferStatus, VaultBlobHeader, VaultBlobReader, VaultMetadataStore, VaultRecord, WrappedKey,
 };

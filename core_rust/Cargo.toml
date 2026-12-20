@@ -15,6 +15,7 @@ blake3.workspace = true
 chacha20poly1305.workspace = true
 ciborium.workspace = true
 ed25519-dalek.workspace = true
+flutter_rust_bridge.workspace = true
 futures-lite.workspace = true
 hex.workspace = true
 hkdf.workspace = true
