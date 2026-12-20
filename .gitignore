@@ -1,0 +1,37 @@
+# Rust / Cargo
+/target
+Cargo.lock.bak
+
+# Encrypted vault blobs & local test data
+*.vaultblob
+*.vaultdb
+*.tmp
+
+# Flutter / Dart
+app_flutter/build/
+app_flutter/.dart_tool/
+app_flutter/.flutter-plugins
+app_flutter/.flutter-plugins-dependencies
+app_flutter/.packages
+app_flutter/.pub-cache/
+app_flutter/.pub/
+
+# Android
+app_flutter/android/.gradle/
+app_flutter/android/local.properties
+app_flutter/android/app/debug/
+app_flutter/android/app/profile/
+app_flutter/android/app/release/
+*.jks
+*.keystore
+
+# Windows
+app_flutter/windows/flutter/ephemeral/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
