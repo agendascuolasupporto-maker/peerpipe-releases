@@ -182,6 +182,22 @@ pub struct ControlAckPayload {
     pub ok: bool,
 }
 
+/// Request sent over `CTRL_ALPN` by a peer returning online to catch up on missed group offers
+/// and seeder announcements from an online group member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSyncRequestPayload {
+    pub group_id: [u8; 32],
+    pub epoch: u64,
+}
+
+/// Response containing topic-encrypted CBOR `GroupGossipEnvelope` blobs for catch-up sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSyncResponsePayload {
+    pub group_id: [u8; 32],
+    pub epoch: u64,
+    pub envelopes_cbor: Vec<Vec<u8>>,
+}
+
 /// Tagged payload carried inside a `SignedEnvelope`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvelopePayload {
@@ -189,6 +205,8 @@ pub enum EnvelopePayload {
     TransferStatusUpdate(TransferStatusUpdatePayload),
     OfferResponse(OfferResponsePayload),
     ControlAck(ControlAckPayload),
+    GroupSyncRequest(GroupSyncRequestPayload),
+    GroupSyncResponse(GroupSyncResponsePayload),
 }
 
 #[derive(Serialize)]
@@ -368,9 +386,26 @@ impl ReplayGuard {
         // Verify Ed25519 signature FIRST before touching the replay cache.
         envelope.verify_signature()?;
 
+        self.check_and_insert(
+            envelope.sender_sign_pubkey,
+            envelope.msg_nonce,
+            envelope.timestamp_unix_s,
+            now_unix_s,
+        )
+    }
+
+    /// Checks nonce uniqueness and inserts it into the replay cache (call ONLY after signature
+    /// verification and timestamp window validation succeed).
+    pub fn check_and_insert(
+        &mut self,
+        sender_sign_pubkey: [u8; 32],
+        msg_nonce: [u8; 16],
+        timestamp_unix_s: u64,
+        now_unix_s: u64,
+    ) -> Result<(), NetError> {
         self.prune(now_unix_s);
 
-        let key = (envelope.sender_sign_pubkey, envelope.msg_nonce);
+        let key = (sender_sign_pubkey, msg_nonce);
         if self.seen.contains_key(&key) {
             return Err(NetError::ReplayDetected);
         }
@@ -387,7 +422,7 @@ impl ReplayGuard {
             }
         }
 
-        self.seen.insert(key, envelope.timestamp_unix_s);
+        self.seen.insert(key, timestamp_unix_s);
         Ok(())
     }
 
@@ -405,7 +440,7 @@ impl ReplayGuard {
     }
 }
 
-mod serde_sig64 {
+pub(crate) mod serde_sig64 {
     use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>

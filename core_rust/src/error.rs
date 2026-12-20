@@ -181,4 +181,19 @@ pub enum NetError {
 
     #[error("iroh transport or blob error: {0}")]
     Transport(String),
+
+    #[error("invalid or unauthenticated WakeUpPush packet")]
+    InvalidWakeUpPacket,
+
+    #[error("group store is invalid or corrupted: {0}")]
+    GroupStoreCorrupted(&'static str),
+
+    #[error("group not found")]
+    GroupNotFound,
+
+    #[error("group control action requires admin signature")]
+    NotGroupAdmin,
+
+    #[error("invalid group epoch")]
+    InvalidGroupEpoch,
 }

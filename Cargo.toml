@@ -18,12 +18,13 @@ chacha20poly1305 = "0.10"
 ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+futures-lite = "2"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 iroh = "1.7"
 iroh-blobs = "0.105"
-# iroh-gossip = "0.103"  # Verified compatible with iroh 1.7 / iroh-blobs 0.105; enabled in Phase 3
+iroh-gossip = "0.103"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

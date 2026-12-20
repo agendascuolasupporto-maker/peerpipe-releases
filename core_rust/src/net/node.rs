@@ -5,25 +5,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_lite::StreamExt;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh_blobs::api::downloader::{DownloadOptions, SplitStrategy};
 use iroh_blobs::api::Store;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::{BlobsProtocol, Hash as IrohHash};
+use iroh_gossip::{Event as GossipEvent, Gossip, GossipSender, TopicId};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::crypto::{DerivedKeys, DeviceRootSeed, FileRootKey};
 use crate::error::NetError;
 use crate::net::contacts::{ContactRecord, ContactStore};
 use crate::net::envelope::{
     ControlAckPayload, EncryptedFileMeta, EnvelopePayload, FileMetaPlain, FileOfferPayload,
-    OfferResponsePayload, ReplayGuard, SignedEnvelope, TransferStatusUpdatePayload,
-    WireTransferStatus,
+    GroupSyncResponsePayload, OfferResponsePayload, ReplayGuard, SignedEnvelope,
+    TransferStatusUpdatePayload, WireTransferStatus,
+};
+use crate::net::groups::{
+    open_group_gossip, seal_group_gossip, unwrap_group_offer_key, GroupFileOfferPayload,
+    GroupGossipEnvelope, GroupGossipPayload, GroupSeederAnnounce, GroupState, GroupStore,
+    SeederInfo,
 };
 use crate::net::key_wrap::{unwrap_file_key_for_peer, wrap_file_key_for_peer};
 use crate::net::pairing::{InviteTicket, DEFAULT_INVITE_TTL_SECS};
@@ -92,6 +101,7 @@ impl NodeConfig {
 pub struct TransferSummary {
     pub file_id: [u8; FILE_ID_LEN],
     pub peer_node_id: [u8; 32],
+    pub group_id: Option<[u8; 32]>,
     pub incoming: bool,
     pub status: WireTransferStatus,
     pub plaintext_size: u64,
@@ -99,7 +109,6 @@ pub struct TransferSummary {
     pub vaultblob_blake3: [u8; 32],
 }
 
-/// Snapshot of an incoming offer received via `SignedEnvelope`.
 #[derive(Debug, Clone)]
 struct IncomingOffer {
     peer_node_id: [u8; 32],
@@ -109,15 +118,22 @@ struct IncomingOffer {
 }
 
 #[derive(Debug, Clone)]
+struct IncomingGroupOffer {
+    payload: GroupFileOfferPayload,
+    status: WireTransferStatus,
+}
+
+#[derive(Debug, Clone)]
 struct OutgoingOffer {
     peer_node_id: [u8; 32],
+    group_id: Option<[u8; 32]>,
     blob_size: u64,
     plaintext_size: u64,
     vaultblob_blake3: [u8; 32],
     status: WireTransferStatus,
 }
 
-/// Result returned after accepting and verifying an incoming 1v1 file offer.
+/// Result returned after accepting and verifying an incoming 1v1 or group file offer.
 #[derive(Debug, Clone)]
 pub struct AcceptedTransferInfo {
     pub file_id: [u8; FILE_ID_LEN],
@@ -132,9 +148,31 @@ pub struct AcceptedTransferInfo {
 struct NodeState {
     replay_guard: ReplayGuard,
     incoming_offers: HashMap<[u8; FILE_ID_LEN], IncomingOffer>,
+    incoming_group_offers: HashMap<[u8; FILE_ID_LEN], IncomingGroupOffer>,
     outgoing_offers: HashMap<[u8; FILE_ID_LEN], OutgoingOffer>,
+    group_seeders: HashMap<[u8; FILE_ID_LEN], Vec<SeederInfo>>,
+    group_gossip_cache: HashMap<([u8; 32], u64), Vec<Vec<u8>>>,
     contacts: ContactStore,
+    groups: GroupStore,
     metadata: VaultMetadataStore,
+}
+
+impl NodeState {
+    fn record_seeder(&mut self, file_id: [u8; FILE_ID_LEN], seeder: SeederInfo) {
+        let entry = self.group_seeders.entry(file_id).or_default();
+        if let Some(existing) = entry.iter_mut().find(|s| s.node_id == seeder.node_id) {
+            *existing = seeder;
+        } else {
+            entry.push(seeder);
+        }
+    }
+
+    fn cache_gossip_envelope(&mut self, group_id: [u8; 32], epoch: u64, cbor: Vec<u8>) {
+        let list = self.group_gossip_cache.entry((group_id, epoch)).or_default();
+        if !list.iter().any(|existing| existing == &cbor) {
+            list.push(cbor);
+        }
+    }
 }
 
 /// Owned handle to either an in-memory or persistent `iroh-blobs` store.
@@ -185,31 +223,47 @@ impl ProtocolHandler for ControlContext {
         let envelope = SignedEnvelope::from_cbor(&frame).map_err(AcceptError::from_err)?;
         let now = now_unix_s();
 
-        let ack_ok = {
+        let response_payload = {
             let mut guard = self.state.lock().await;
             if guard.replay_guard.verify_and_accept(&envelope, now).is_err() {
-                false
+                EnvelopePayload::ControlAck(ControlAckPayload {
+                    acked_nonce: envelope.msg_nonce,
+                    ok: false,
+                })
+            } else if let EnvelopePayload::GroupSyncRequest(req) = &envelope.payload {
+                let envelopes_cbor = guard
+                    .groups
+                    .get(&req.group_id)
+                    .filter(|g| {
+                        g.epoch == req.epoch
+                            && g.member_by_sign_pubkey(&envelope.sender_sign_pubkey)
+                                .is_some()
+                    })
+                    .and_then(|_| guard.group_gossip_cache.get(&(req.group_id, req.epoch)))
+                    .cloned()
+                    .unwrap_or_default();
+                EnvelopePayload::GroupSyncResponse(GroupSyncResponsePayload {
+                    group_id: req.group_id,
+                    epoch: req.epoch,
+                    envelopes_cbor,
+                })
             } else {
-                handle_verified_envelope(&mut guard, remote_id, &envelope)
+                let ack_ok = handle_verified_envelope(&mut guard, remote_id, &envelope);
+                EnvelopePayload::ControlAck(ControlAckPayload {
+                    acked_nonce: envelope.msg_nonce,
+                    ok: ack_ok,
+                })
             }
         };
 
-        let ack = SignedEnvelope::sign(
-            &self.keys.node_sign_key,
-            EnvelopePayload::ControlAck(ControlAckPayload {
-                acked_nonce: envelope.msg_nonce,
-                ok: ack_ok,
-            }),
-            now,
-        )
-        .map_err(AcceptError::from_err)?;
-        let ack_bytes = ack.to_cbor().map_err(AcceptError::from_err)?;
-        write_frame(&mut send, &ack_bytes)
+        let resp_env = SignedEnvelope::sign(&self.keys.node_sign_key, response_payload, now)
+            .map_err(AcceptError::from_err)?;
+        let resp_bytes = resp_env.to_cbor().map_err(AcceptError::from_err)?;
+        write_frame(&mut send, &resp_bytes)
             .await
             .map_err(AcceptError::from_err)?;
         let _ = send.finish();
-        // Keep the connection alive until the peer reads the ACK or closes the connection,
-        // otherwise returning from `accept()` immediately drops the QUIC connection.
+        // Keep the connection alive until the peer reads the response or closes the connection.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), connection.closed()).await;
 
         Ok(())
@@ -221,7 +275,6 @@ fn handle_verified_envelope(
     remote_node_id: [u8; 32],
     envelope: &SignedEnvelope,
 ) -> bool {
-    // Enforce contact pinning when sender is already paired.
     if let Some(contact) = state.contacts.get(&remote_node_id) {
         if contact.sign_pubkey != envelope.sender_sign_pubkey {
             return false;
@@ -269,19 +322,86 @@ fn handle_verified_envelope(
             }
             false
         }
-        EnvelopePayload::ControlAck(_) => true,
+        EnvelopePayload::ControlAck(_)
+        | EnvelopePayload::GroupSyncRequest(_)
+        | EnvelopePayload::GroupSyncResponse(_) => true,
     }
 }
 
-/// Live P2PVault networking node combining `iroh::Endpoint`, `iroh-blobs`, and the
-/// authenticated `CTRL_ALPN` envelope channel.
+fn ingest_group_gossip_cbor(
+    state: &mut NodeState,
+    memory_lookup: &MemoryLookup,
+    group_id: &[u8; 32],
+    cbor: &[u8],
+    now: u64,
+) -> Result<bool, NetError> {
+    let env = GroupGossipEnvelope::from_cbor(cbor)?;
+    let group = state
+        .groups
+        .get(group_id)
+        .ok_or(NetError::GroupNotFound)?
+        .clone();
+
+    let (payload, _sender_sign_pk) =
+        open_group_gossip(&env, &group, &mut state.replay_guard, now)?;
+
+    state.cache_gossip_envelope(*group_id, group.epoch, cbor.to_vec());
+
+    match payload {
+        GroupGossipPayload::Offer(offer) => {
+            if offer.iroh_blob_hash != offer.vaultblob_blake3 {
+                return Err(NetError::BlobHashMismatch);
+            }
+            for seeder in &offer.seeders {
+                if let Ok(addr) = build_endpoint_addr(
+                    seeder.node_id,
+                    &seeder.direct_addrs,
+                    seeder.relay_url.as_deref(),
+                ) {
+                    memory_lookup.add_endpoint_info(addr);
+                }
+                state.record_seeder(offer.file_id, seeder.clone());
+            }
+            let is_new = !state.incoming_group_offers.contains_key(&offer.file_id);
+            if is_new {
+                state.incoming_group_offers.insert(
+                    offer.file_id,
+                    IncomingGroupOffer {
+                        payload: *offer,
+                        status: WireTransferStatus::Standby,
+                    },
+                );
+            }
+            Ok(is_new)
+        }
+        GroupGossipPayload::SeederAnnounce(announce) => {
+            if let Ok(addr) = build_endpoint_addr(
+                announce.seeder.node_id,
+                &announce.seeder.direct_addrs,
+                announce.seeder.relay_url.as_deref(),
+            ) {
+                memory_lookup.add_endpoint_info(addr);
+            }
+            state.record_seeder(announce.file_id, announce.seeder);
+            Ok(false)
+        }
+    }
+}
+
+type GroupSenderMap = Arc<Mutex<HashMap<([u8; 32], u64), GossipSender>>>;
+
+/// Live P2PVault networking node combining `iroh::Endpoint`, `iroh-blobs`, `iroh-gossip`,
+/// and the authenticated `CTRL_ALPN` envelope channel.
 pub struct P2pNode {
     endpoint: Endpoint,
     router: Router,
     store: StoreHolder,
+    gossip: Gossip,
     memory_lookup: MemoryLookup,
     keys: Arc<DerivedKeys>,
     state: Arc<Mutex<NodeState>>,
+    group_senders: GroupSenderMap,
+    gossip_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     blobs_dir: PathBuf,
     network_mode: NetworkMode,
 }
@@ -294,8 +414,10 @@ impl P2pNode {
         std::fs::create_dir_all(&blobs_dir)?;
 
         let contacts_path = config.state_dir.join("contacts.vaultdb");
+        let groups_path = config.state_dir.join("groups.vaultdb");
         let metadata_path = config.state_dir.join("index.vaultdb");
         let contacts = ContactStore::open_or_create(&contacts_path, &keys.vault_db_key)?;
+        let groups = GroupStore::open_or_create(&groups_path, &keys.vault_db_key)?;
         let metadata = VaultMetadataStore::open_or_create(&metadata_path, &keys.vault_db_key)?;
 
         let secret_key = SecretKey::from_bytes(keys.node_sign_key.as_bytes());
@@ -326,11 +448,17 @@ impl P2pNode {
             }
         };
 
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+
         let state = Arc::new(Mutex::new(NodeState {
             replay_guard: ReplayGuard::default(),
             incoming_offers: HashMap::new(),
+            incoming_group_offers: HashMap::new(),
             outgoing_offers: HashMap::new(),
+            group_seeders: HashMap::new(),
+            group_gossip_cache: HashMap::new(),
             contacts,
+            groups,
             metadata,
         }));
 
@@ -342,6 +470,7 @@ impl P2pNode {
 
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, blobs_proto)
+            .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(CTRL_ALPN, ctrl_proto)
             .spawn();
 
@@ -349,9 +478,12 @@ impl P2pNode {
             endpoint,
             router,
             store,
+            gossip,
             memory_lookup,
             keys,
             state,
+            group_senders: Arc::new(Mutex::new(HashMap::new())),
+            gossip_tasks: Arc::new(Mutex::new(Vec::new())),
             blobs_dir,
             network_mode: config.network_mode,
         })
@@ -382,25 +514,47 @@ impl P2pNode {
         self.endpoint.addr()
     }
 
+    /// Returns a `SeederInfo` describing how peers can reach this node.
+    pub fn current_seeder_info(&self) -> SeederInfo {
+        let addr = self.endpoint.addr();
+        let direct_addrs = addr.ip_addrs().map(|s| s.to_string()).collect();
+        let relay_url = if self.network_mode == NetworkMode::DefaultRelay {
+            addr.relay_urls().next().map(|u| u.to_string())
+        } else {
+            None
+        };
+        SeederInfo {
+            node_id: self.node_id(),
+            direct_addrs,
+            relay_url,
+        }
+    }
+
+    /// Registers a peer's reachable address into `MemoryLookup`.
+    pub fn register_peer_addr(
+        &self,
+        node_id: [u8; 32],
+        direct_addrs: &[String],
+        relay_url: Option<&str>,
+    ) -> Result<(), NetError> {
+        let addr = build_endpoint_addr(node_id, direct_addrs, relay_url)?;
+        self.memory_lookup.add_endpoint_info(addr);
+        Ok(())
+    }
+
     /// Builds a fresh `InviteTicket` carrying this node's public keys and reachable addresses.
     pub fn create_invite_ticket(
         &self,
         ttl_secs: Option<u64>,
         group_id: Option<[u8; 32]>,
     ) -> InviteTicket {
-        let addr = self.endpoint.addr();
-        let direct_addrs: Vec<String> = addr.ip_addrs().map(|s| s.to_string()).collect();
-        let relay_url = if self.network_mode == NetworkMode::DefaultRelay {
-            addr.relay_urls().next().map(|u| u.to_string())
-        } else {
-            None
-        };
+        let info = self.current_seeder_info();
         InviteTicket::new(
             self.node_id(),
             self.sign_pubkey(),
             self.dh_pubkey(),
-            direct_addrs,
-            relay_url,
+            info.direct_addrs,
+            info.relay_url,
             now_unix_s(),
             ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS),
             group_id,
@@ -419,12 +573,11 @@ impl P2pNode {
             return Err(NetError::InviteExpired);
         }
 
-        let endpoint_addr = build_endpoint_addr(
+        self.register_peer_addr(
             ticket.node_id,
             &ticket.direct_addrs,
             ticket.relay_url.as_deref(),
         )?;
-        self.memory_lookup.add_endpoint_info(endpoint_addr);
 
         let contact = ContactRecord {
             node_id: ticket.node_id,
@@ -442,39 +595,98 @@ impl P2pNode {
         Ok(contact)
     }
 
-    /// Registers a peer's reachable address into `MemoryLookup` from stored contact data.
-    async fn resolve_peer_contact(
-        &self,
-        peer_node_id: &[u8; 32],
-    ) -> Result<(ContactRecord, EndpointAddr), NetError> {
-        let contact = {
-            let guard = self.state.lock().await;
-            guard
-                .contacts
-                .get(peer_node_id)
-                .cloned()
-                .ok_or(NetError::ContactNotFound)?
-        };
-        let addr = build_endpoint_addr(
-            contact.node_id,
-            &contact.direct_addrs,
-            contact.relay_url.as_deref(),
-        )?;
-        self.memory_lookup.add_endpoint_info(addr.clone());
-        Ok((contact, addr))
+    /// Persists a `GroupState` inside the encrypted `GroupStore`.
+    pub async fn register_group(&self, state: GroupState) -> Result<(), NetError> {
+        let mut guard = self.state.lock().await;
+        guard.groups.upsert(state);
+        guard.groups.save(&self.keys.vault_db_key)?;
+        Ok(())
     }
 
-    /// Encrypts `src_path` into a `.vaultblob`, imports it into `iroh-blobs` with zero
-    /// re-encryption, sends an authenticated `FileOffer` over `CTRL_ALPN`, and records it locally.
-    pub async fn send_file_offer(
+    /// Fetches a persisted `GroupState` by `group_id`.
+    pub async fn get_group(&self, group_id: &[u8; 32]) -> Option<GroupState> {
+        let guard = self.state.lock().await;
+        guard.groups.get(group_id).cloned()
+    }
+
+    /// Lists all persisted groups.
+    pub async fn list_groups(&self) -> Vec<GroupState> {
+        let guard = self.state.lock().await;
+        guard.groups.list_all().into_iter().cloned().collect()
+    }
+
+    /// Subscribes to the current epoch `iroh-gossip` topic for `group_id` and spawns a listener
+    /// task that decrypts, verifies, caches, and ingests `Offer` and `SeederAnnounce` messages.
+    pub async fn join_group_topic(
         &self,
-        peer_node_id: &[u8; 32],
+        group_id: &[u8; 32],
+        bootstrap_node_ids: Vec<[u8; 32]>,
+    ) -> Result<(), NetError> {
+        let group = self
+            .get_group(group_id)
+            .await
+            .ok_or(NetError::GroupNotFound)?;
+        let topic_key = (group.group_id, group.epoch);
+        let topic_id = TopicId::from_bytes(group.current_topic_id());
+
+        let mut bootstrap = Vec::with_capacity(bootstrap_node_ids.len());
+        for id_bytes in bootstrap_node_ids {
+            if id_bytes != self.node_id() {
+                bootstrap.push(
+                    EndpointId::from_bytes(&id_bytes).map_err(|_| NetError::InvalidSignature)?,
+                );
+            }
+        }
+
+        let topic = self
+            .gossip
+            .subscribe(topic_id, bootstrap)
+            .await
+            .map_err(|e| NetError::Transport(e.to_string()))?;
+        let (sender, mut receiver) = topic.split();
+
+        {
+            let mut senders = self.group_senders.lock().await;
+            senders.insert(topic_key, sender);
+        }
+
+        let state = Arc::clone(&self.state);
+        let lookup = self.memory_lookup.clone();
+        let gid = *group_id;
+        let handle = tokio::spawn(async move {
+            while let Some(event) = receiver.next().await {
+                if let Ok(GossipEvent::Received(msg)) = event {
+                    let mut guard = state.lock().await;
+                    let _ = ingest_group_gossip_cbor(
+                        &mut guard,
+                        &lookup,
+                        &gid,
+                        msg.content.as_ref(),
+                        now_unix_s(),
+                    );
+                }
+            }
+        });
+
+        let mut tasks = self.gossip_tasks.lock().await;
+        tasks.push(handle);
+        Ok(())
+    }
+
+    /// Encrypts `src_path` into a `.vaultblob`, imports it into `iroh-blobs` (zero re-encryption),
+    /// wraps the `FileRootKey` individually for every group member, caches the encrypted envelope
+    /// for offline→online catch-up sync, and broadcasts it over `iroh-gossip`.
+    pub async fn send_group_file_offer(
+        &self,
+        group_id: &[u8; 32],
         src_path: &Path,
         display_name: impl Into<String>,
         mime_type: impl Into<String>,
-        group_id: Option<[u8; 32]>,
     ) -> Result<[u8; FILE_ID_LEN], NetError> {
-        let (contact, peer_addr) = self.resolve_peer_contact(peer_node_id).await?;
+        let group = self
+            .get_group(group_id)
+            .await
+            .ok_or(NetError::GroupNotFound)?;
 
         let mut file_id = [0u8; FILE_ID_LEN];
         OsRng.fill_bytes(&mut file_id);
@@ -487,7 +699,447 @@ impl P2pNode {
         let blob_size = std::fs::metadata(&blob_path)?.len();
         let vaultblob_blake3 = hash_blob(&blob_path)?;
 
-        // Import the encrypted `.vaultblob` as-is into `iroh-blobs` (zero re-encryption).
+        let tag_info = self
+            .store
+            .as_store()
+            .blobs()
+            .add_path(&blob_path)
+            .with_tag()
+            .await
+            .map_err(|e| NetError::Transport(e.to_string()))?;
+        let iroh_blob_hash = *tag_info.hash.as_bytes();
+        if iroh_blob_hash != vaultblob_blake3 {
+            return Err(NetError::BlobHashMismatch);
+        }
+
+        let created_at = now_unix_s();
+        let display_name = display_name.into();
+        let mime_type = mime_type.into();
+        let meta = FileMetaPlain {
+            display_name: display_name.clone(),
+            mime_type: mime_type.clone(),
+            created_at,
+        };
+        let encrypted_meta =
+            EncryptedFileMeta::seal(&file_key, &file_id, &vaultblob_blake3, &meta)?;
+
+        let mut wrapped_keys = Vec::with_capacity(group.members.len());
+        for member in &group.members {
+            wrapped_keys.push(wrap_file_key_for_peer(
+                &member.dh_pubkey,
+                &vaultblob_blake3,
+                &file_key,
+            )?);
+        }
+
+        let self_seeder = self.current_seeder_info();
+        let offer_payload = GroupFileOfferPayload {
+            group_id: group.group_id,
+            epoch: group.epoch,
+            file_id,
+            iroh_blob_hash,
+            vaultblob_blake3,
+            blob_size,
+            plaintext_size,
+            encrypted_meta,
+            sender_node_id: self.node_id(),
+            seeders: vec![self_seeder.clone()],
+            wrapped_keys,
+        };
+
+        let gossip_env = seal_group_gossip(
+            &group,
+            &self.keys.node_sign_key,
+            GroupGossipPayload::Offer(Box::new(offer_payload)),
+            created_at,
+        )?;
+        let cbor = gossip_env.to_cbor()?;
+
+        let local_wrapped = wrap_file_key(&self.keys.local_wrap_key, &file_id, &file_key)?;
+        let record = VaultRecord {
+            file_id,
+            display_name,
+            mime_type,
+            plaintext_size,
+            blob_path_rel: blob_rel,
+            blob_hash: vaultblob_blake3,
+            group_id: Some(group.group_id),
+            transfer_status: TransferStatus::Seeding,
+            created_at,
+            wrapped_file_key: local_wrapped,
+        };
+
+        {
+            let mut guard = self.state.lock().await;
+            guard.metadata.upsert(record);
+            guard.metadata.save(&self.keys.vault_db_key)?;
+            guard.record_seeder(file_id, self_seeder);
+            guard.cache_gossip_envelope(group.group_id, group.epoch, cbor.clone());
+            guard.outgoing_offers.insert(
+                file_id,
+                OutgoingOffer {
+                    peer_node_id: self.node_id(),
+                    group_id: Some(group.group_id),
+                    blob_size,
+                    plaintext_size,
+                    vaultblob_blake3,
+                    status: WireTransferStatus::Seeding,
+                },
+            );
+        }
+
+        if let Some(sender) = self
+            .group_senders
+            .lock()
+            .await
+            .get(&(group.group_id, group.epoch))
+            .cloned()
+        {
+            sender
+                .broadcast(cbor.into())
+                .await
+                .map_err(|e| NetError::Transport(e.to_string()))?;
+        }
+
+        Ok(file_id)
+    }
+
+    /// Requests cached topic-encrypted group offers and seeder announcements from an online group
+    /// member via `CTRL_ALPN` (used for offline→online catch-up without any central server).
+    pub async fn sync_group_from_peer(
+        &self,
+        group_id: &[u8; 32],
+        peer_node_id: &[u8; 32],
+    ) -> Result<usize, NetError> {
+        let group = self
+            .get_group(group_id)
+            .await
+            .ok_or(NetError::GroupNotFound)?;
+        let peer_member = group
+            .members
+            .iter()
+            .find(|m| &m.node_id == peer_node_id)
+            .cloned()
+            .ok_or(NetError::ContactNotFound)?;
+
+        let (_, peer_addr) = self.resolve_peer_contact(peer_node_id).await?;
+        let req_env = SignedEnvelope::sign(
+            &self.keys.node_sign_key,
+            EnvelopePayload::GroupSyncRequest(crate::net::envelope::GroupSyncRequestPayload {
+                group_id: group.group_id,
+                epoch: group.epoch,
+            }),
+            now_unix_s(),
+        )?;
+
+        let resp_env = self
+            .send_control_request(peer_addr, &peer_member.sign_pubkey, &req_env)
+            .await?;
+
+        let envelopes_cbor = match resp_env.payload {
+            EnvelopePayload::GroupSyncResponse(resp) => resp.envelopes_cbor,
+            _ => {
+                return Err(NetError::InvalidStateTransition(
+                    "unexpected group sync response",
+                ))
+            }
+        };
+
+        let now = now_unix_s();
+        let mut new_offers = 0usize;
+        let mut guard = self.state.lock().await;
+        for cbor in envelopes_cbor {
+            if let Ok(is_new) =
+                ingest_group_gossip_cbor(&mut guard, &self.memory_lookup, group_id, &cbor, now)
+            {
+                if is_new {
+                    new_offers += 1;
+                }
+            }
+        }
+        Ok(new_offers)
+    }
+
+    /// Accepts a `Standby` group offer, downloads the encrypted `.vaultblob` from all known
+    /// seeders (multi-provider `SplitStrategy::Split` with automatic per-seeder fallback), verifies
+    /// integrity (`verify_all` + BLAKE3), stores it locally, enters `Seeding`, and announces self
+    /// as a seeder to the group.
+    pub async fn accept_group_offer(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+    ) -> Result<AcceptedTransferInfo, NetError> {
+        let (offer, mut seeders) = {
+            let mut guard = self.state.lock().await;
+            let entry = guard
+                .incoming_group_offers
+                .get_mut(file_id)
+                .ok_or(NetError::OfferNotFound)?;
+            if entry.status != WireTransferStatus::Standby {
+                return Err(NetError::InvalidStateTransition(
+                    "only Standby group offers can be accepted",
+                ));
+            }
+            entry.status = WireTransferStatus::Accepted;
+            let offer = entry.payload.clone();
+            let mut list = guard
+                .group_seeders
+                .get(file_id)
+                .cloned()
+                .unwrap_or_default();
+            for s in &offer.seeders {
+                if !list.iter().any(|existing| existing.node_id == s.node_id) {
+                    list.push(s.clone());
+                }
+            }
+            (offer, list)
+        };
+
+        let self_id = self.node_id();
+        seeders.retain(|s| s.node_id != self_id);
+        if seeders.is_empty() {
+            return Err(NetError::Transport("no seeders available for group offer".into()));
+        }
+
+        let file_key = unwrap_group_offer_key(&offer, &self.keys.node_dh_key)?;
+        let meta = offer
+            .encrypted_meta
+            .open(&file_key, &offer.file_id, &offer.vaultblob_blake3)?;
+
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(entry) = guard.incoming_group_offers.get_mut(file_id) {
+                entry.status = WireTransferStatus::Downloading;
+            }
+        }
+
+        let mut provider_ids = Vec::with_capacity(seeders.len());
+        for seeder in &seeders {
+            if let Ok(addr) = build_endpoint_addr(
+                seeder.node_id,
+                &seeder.direct_addrs,
+                seeder.relay_url.as_deref(),
+            ) {
+                self.memory_lookup.add_endpoint_info(addr);
+            }
+            if let Ok(id) = EndpointId::from_bytes(&seeder.node_id) {
+                provider_ids.push(id);
+            }
+        }
+
+        let iroh_hash = IrohHash::from_bytes(offer.iroh_blob_hash);
+        self.download_from_seeders(iroh_hash, &provider_ids).await?;
+
+        let file_id_hex = hex::encode(file_id);
+        let blob_rel = format!("blobs/{file_id_hex}.vaultblob");
+        let blob_path = self.blobs_dir.join(format!("{file_id_hex}.vaultblob"));
+
+        self.store
+            .as_store()
+            .blobs()
+            .export(iroh_hash, &blob_path)
+            .finish()
+            .await
+            .map_err(|e| NetError::Transport(e.to_string()))?;
+
+        let disk_size = std::fs::metadata(&blob_path)?.len();
+        let actual_hash = hash_blob(&blob_path)?;
+        if disk_size != offer.blob_size || actual_hash != offer.vaultblob_blake3 {
+            let _ = std::fs::remove_file(&blob_path);
+            return Err(NetError::BlobHashMismatch);
+        }
+
+        let reader = VaultBlobReader::open(
+            &blob_path,
+            FileRootKey::from_bytes(*file_key.as_bytes()),
+        )?;
+        if reader.plaintext_size() != offer.plaintext_size {
+            let _ = std::fs::remove_file(&blob_path);
+            return Err(NetError::BlobHashMismatch);
+        }
+        if let Err(err) = reader.verify_all() {
+            let _ = std::fs::remove_file(&blob_path);
+            return Err(NetError::Vault(err));
+        }
+
+        let local_wrapped = wrap_file_key(&self.keys.local_wrap_key, file_id, &file_key)?;
+        let record = VaultRecord {
+            file_id: *file_id,
+            display_name: meta.display_name.clone(),
+            mime_type: meta.mime_type.clone(),
+            plaintext_size: offer.plaintext_size,
+            blob_path_rel: blob_rel,
+            blob_hash: offer.vaultblob_blake3,
+            group_id: Some(offer.group_id),
+            transfer_status: TransferStatus::Seeding,
+            created_at: meta.created_at,
+            wrapped_file_key: local_wrapped,
+        };
+
+        let self_seeder = self.current_seeder_info();
+        let announce_cbor = if let Some(group) = self.get_group(&offer.group_id).await {
+            let announce = GroupSeederAnnounce {
+                group_id: group.group_id,
+                epoch: group.epoch,
+                file_id: *file_id,
+                vaultblob_blake3: offer.vaultblob_blake3,
+                seeder: self_seeder.clone(),
+            };
+            let env = seal_group_gossip(
+                &group,
+                &self.keys.node_sign_key,
+                GroupGossipPayload::SeederAnnounce(announce),
+                now_unix_s(),
+            )?;
+            Some(((group.group_id, group.epoch), env.to_cbor()?))
+        } else {
+            None
+        };
+
+        {
+            let mut guard = self.state.lock().await;
+            guard.metadata.upsert(record);
+            guard.metadata.save(&self.keys.vault_db_key)?;
+            guard.record_seeder(*file_id, self_seeder);
+            if let Some(entry) = guard.incoming_group_offers.get_mut(file_id) {
+                entry.status = WireTransferStatus::Seeding;
+            }
+            if let Some(((gid, epoch), ref cbor)) = announce_cbor {
+                guard.cache_gossip_envelope(gid, epoch, cbor.clone());
+            }
+        }
+
+        if let Some((topic_key, cbor)) = announce_cbor {
+            if let Some(sender) = self.group_senders.lock().await.get(&topic_key).cloned() {
+                let _ = sender.broadcast(cbor.into()).await;
+            }
+        }
+
+        Ok(AcceptedTransferInfo {
+            file_id: *file_id,
+            blob_path,
+            plaintext_size: offer.plaintext_size,
+            blob_size: offer.blob_size,
+            vaultblob_blake3: offer.vaultblob_blake3,
+            mime_type: meta.mime_type,
+            display_name: meta.display_name,
+        })
+    }
+
+    /// Rejects a `Standby` incoming group offer without downloading any bytes.
+    pub async fn reject_group_offer(&self, file_id: &[u8; FILE_ID_LEN]) -> Result<(), NetError> {
+        let mut guard = self.state.lock().await;
+        let entry = guard
+            .incoming_group_offers
+            .get_mut(file_id)
+            .ok_or(NetError::OfferNotFound)?;
+        if entry.status != WireTransferStatus::Standby {
+            return Err(NetError::InvalidStateTransition(
+                "only Standby group offers can be rejected",
+            ));
+        }
+        entry.status = WireTransferStatus::Rejected;
+        Ok(())
+    }
+
+    /// Returns all known seeders for a given group `file_id`.
+    pub async fn list_group_seeders(&self, file_id: &[u8; FILE_ID_LEN]) -> Vec<SeederInfo> {
+        let guard = self.state.lock().await;
+        guard.group_seeders.get(file_id).cloned().unwrap_or_default()
+    }
+
+    /// Downloads a blob using multi-provider `SplitStrategy::Split` when multiple seeders are
+    /// available, falling back sequentially across individual seeders if a provider is offline.
+    async fn download_from_seeders(
+        &self,
+        hash: IrohHash,
+        providers: &[EndpointId],
+    ) -> Result<(), NetError> {
+        let downloader = self.store.as_store().downloader(&self.endpoint);
+        let mut last_err = String::from("no reachable seeders");
+
+        if providers.len() > 1 {
+            let opts = DownloadOptions {
+                request: iroh_blobs::protocol::GetRequest::blob(hash).into(),
+                providers: Arc::new(providers.to_vec()),
+                strategy: SplitStrategy::Split,
+            };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                downloader.download_with_opts(opts),
+            )
+            .await
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => last_err = e.to_string(),
+                Err(_) => last_err = "multi-seeder download timed out".to_string(),
+            }
+        }
+
+        for provider in providers {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                downloader.download(hash, vec![*provider]),
+            )
+            .await
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => last_err = e.to_string(),
+                Err(_) => last_err = "single-seeder download timed out".to_string(),
+            }
+        }
+
+        Err(NetError::Transport(last_err))
+    }
+
+    /// Registers a peer's reachable address into `MemoryLookup` from stored contact data.
+    async fn resolve_peer_contact(
+        &self,
+        peer_node_id: &[u8; 32],
+    ) -> Result<(Option<ContactRecord>, EndpointAddr), NetError> {
+        let contact = {
+            let guard = self.state.lock().await;
+            guard.contacts.get(peer_node_id).cloned()
+        };
+        if let Some(c) = contact {
+            let addr =
+                build_endpoint_addr(c.node_id, &c.direct_addrs, c.relay_url.as_deref())?;
+            self.memory_lookup.add_endpoint_info(addr.clone());
+            return Ok((Some(c), addr));
+        }
+
+        // Fall back to direct EndpointId if already registered in MemoryLookup (e.g. via gossip).
+        let id = EndpointId::from_bytes(peer_node_id).map_err(|_| NetError::InvalidSignature)?;
+        if let Some(info) = self.memory_lookup.get_endpoint_info(id) {
+            let addr = EndpointAddr::from_parts(id, info.addrs().cloned());
+            return Ok((None, addr));
+        }
+        Err(NetError::ContactNotFound)
+    }
+
+    /// Encrypts `src_path` into a `.vaultblob`, imports it into `iroh-blobs` with zero
+    /// re-encryption, sends an authenticated 1v1 `FileOffer` over `CTRL_ALPN`, and records it.
+    pub async fn send_file_offer(
+        &self,
+        peer_node_id: &[u8; 32],
+        src_path: &Path,
+        display_name: impl Into<String>,
+        mime_type: impl Into<String>,
+        group_id: Option<[u8; 32]>,
+    ) -> Result<[u8; FILE_ID_LEN], NetError> {
+        let (contact_opt, peer_addr) = self.resolve_peer_contact(peer_node_id).await?;
+        let contact = contact_opt.ok_or(NetError::ContactNotFound)?;
+
+        let mut file_id = [0u8; FILE_ID_LEN];
+        OsRng.fill_bytes(&mut file_id);
+        let file_key = FileRootKey::generate();
+        let file_id_hex = hex::encode(file_id);
+        let blob_rel = format!("blobs/{file_id_hex}.vaultblob");
+        let blob_path = self.blobs_dir.join(format!("{file_id_hex}.vaultblob"));
+
+        let (_, plaintext_size) = encrypt_file(src_path, &blob_path, &file_key, file_id)?;
+        let blob_size = std::fs::metadata(&blob_path)?.len();
+        let vaultblob_blake3 = hash_blob(&blob_path)?;
+
         let tag_info = self
             .store
             .as_store()
@@ -558,6 +1210,7 @@ impl P2pNode {
             file_id,
             OutgoingOffer {
                 peer_node_id: contact.node_id,
+                group_id,
                 blob_size,
                 plaintext_size,
                 vaultblob_blake3,
@@ -567,9 +1220,9 @@ impl P2pNode {
         Ok(file_id)
     }
 
-    /// Accepts a `Standby` incoming offer, downloads the encrypted `.vaultblob` via `iroh-blobs`,
-    /// verifies its BLAKE3 hash and Poly1305 chunks (`verify_all`), persists it in the encrypted
-    /// vault metadata store, and transitions to `Seeding`.
+    /// Accepts a `Standby` incoming 1v1 offer, downloads the encrypted `.vaultblob` via
+    /// `iroh-blobs`, verifies its BLAKE3 hash and Poly1305 chunks (`verify_all`), persists it in
+    /// the encrypted vault metadata store, and transitions to `Seeding`.
     pub async fn accept_offer(
         &self,
         file_id: &[u8; FILE_ID_LEN],
@@ -593,7 +1246,6 @@ impl P2pNode {
             )
         };
 
-        // Unwrap file key & decrypt metadata strictly from authenticated fields.
         let file_key = unwrap_file_key_for_peer(
             &self.keys.node_dh_key,
             &payload.vaultblob_blake3,
@@ -657,7 +1309,6 @@ impl P2pNode {
             .await
             .map_err(|e| NetError::Transport(e.to_string()))?;
 
-        // Verify disk size, BLAKE3 digest, and every `.vaultblob` Poly1305 chunk tag.
         let disk_size = std::fs::metadata(&blob_path)?.len();
         let actual_hash = hash_blob(&blob_path)?;
         if disk_size != payload.blob_size || actual_hash != payload.vaultblob_blake3 {
@@ -726,7 +1377,7 @@ impl P2pNode {
         })
     }
 
-    /// Rejects a `Standby` incoming offer without downloading any bytes.
+    /// Rejects a `Standby` incoming 1v1 offer without downloading any bytes.
     pub async fn reject_offer(&self, file_id: &[u8; FILE_ID_LEN]) -> Result<(), NetError> {
         let (peer_node_id, sender_sign_pubkey) = {
             let mut guard = self.state.lock().await;
@@ -775,10 +1426,7 @@ impl P2pNode {
         };
 
         let file_key = unwrap_file_key(&self.keys.local_wrap_key, file_id, &wrapped_key)?;
-        let state_dir = self
-            .blobs_dir
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
+        let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
         let blob_path = state_dir.join(blob_rel);
 
         if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -789,14 +1437,31 @@ impl P2pNode {
         Ok(written)
     }
 
-    /// Lists all tracked incoming and outgoing transfers.
+    /// Lists all tracked incoming (1v1 + group) and outgoing transfers.
     pub async fn list_transfers(&self) -> Vec<TransferSummary> {
         let guard = self.state.lock().await;
-        let mut out = Vec::with_capacity(guard.incoming_offers.len() + guard.outgoing_offers.len());
+        let mut out = Vec::with_capacity(
+            guard.incoming_offers.len()
+                + guard.incoming_group_offers.len()
+                + guard.outgoing_offers.len(),
+        );
         for (&file_id, offer) in &guard.incoming_offers {
             out.push(TransferSummary {
                 file_id,
                 peer_node_id: offer.peer_node_id,
+                group_id: offer.payload.group_id,
+                incoming: true,
+                status: offer.status,
+                plaintext_size: offer.payload.plaintext_size,
+                blob_size: offer.payload.blob_size,
+                vaultblob_blake3: offer.payload.vaultblob_blake3,
+            });
+        }
+        for (&file_id, offer) in &guard.incoming_group_offers {
+            out.push(TransferSummary {
+                file_id,
+                peer_node_id: offer.payload.sender_node_id,
+                group_id: Some(offer.payload.group_id),
                 incoming: true,
                 status: offer.status,
                 plaintext_size: offer.payload.plaintext_size,
@@ -808,6 +1473,7 @@ impl P2pNode {
             out.push(TransferSummary {
                 file_id,
                 peer_node_id: offer.peer_node_id,
+                group_id: offer.group_id,
                 incoming: false,
                 status: offer.status,
                 plaintext_size: offer.plaintext_size,
@@ -832,19 +1498,26 @@ impl P2pNode {
         Some(state_dir.join(&rec.blob_path_rel))
     }
 
-    /// Cleanly shuts down the router, blob store, and endpoint.
+    /// Cleanly shuts down gossip tasks, router, blob store, and endpoint.
     pub async fn shutdown(self) {
+        {
+            let mut tasks = self.gossip_tasks.lock().await;
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        let _ = self.gossip.shutdown().await;
         let _ = self.router.shutdown().await;
         self.store.shutdown().await;
         self.endpoint.close().await;
     }
 
-    async fn send_control_envelope(
+    async fn send_control_request(
         &self,
         peer_addr: EndpointAddr,
         expected_peer_sign_pubkey: &[u8; 32],
         envelope: &SignedEnvelope,
-    ) -> Result<bool, NetError> {
+    ) -> Result<SignedEnvelope, NetError> {
         let conn = self
             .endpoint
             .connect(peer_addr, CTRL_ALPN)
@@ -860,17 +1533,28 @@ impl P2pNode {
         send.finish()
             .map_err(|e| NetError::Transport(e.to_string()))?;
 
-        let ack_bytes = read_frame(&mut recv).await?;
-        let ack_env = SignedEnvelope::from_cbor(&ack_bytes)?;
+        let resp_bytes = read_frame(&mut recv).await?;
+        let resp_env = SignedEnvelope::from_cbor(&resp_bytes)?;
         let now = now_unix_s();
         {
             let mut guard = self.state.lock().await;
             guard
                 .replay_guard
-                .verify_and_accept_from(&ack_env, expected_peer_sign_pubkey, now)?;
+                .verify_and_accept_from(&resp_env, expected_peer_sign_pubkey, now)?;
         }
+        Ok(resp_env)
+    }
 
-        match ack_env.payload {
+    async fn send_control_envelope(
+        &self,
+        peer_addr: EndpointAddr,
+        expected_peer_sign_pubkey: &[u8; 32],
+        envelope: &SignedEnvelope,
+    ) -> Result<bool, NetError> {
+        let resp_env = self
+            .send_control_request(peer_addr, expected_peer_sign_pubkey, envelope)
+            .await?;
+        match resp_env.payload {
             EnvelopePayload::ControlAck(ack) if ack.acked_nonce == envelope.msg_nonce => {
                 Ok(ack.ok)
             }

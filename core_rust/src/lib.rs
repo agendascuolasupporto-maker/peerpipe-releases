@@ -8,9 +8,12 @@ pub use crypto::{
 };
 pub use error::{CryptoError, NetError, VaultError};
 pub use net::{
-    ContactRecord, ContactStore, EnvelopePayload, FileMetaPlain, FileOfferPayload, InviteTicket,
-    NetworkMode, NodeConfig, P2pNode, ReplayGuard, SignedEnvelope, Spake2Role, Spake2Session,
-    TransferSummary, WireTransferStatus, WrappedKeyEnvelope,
+    build_wakeup_push, open_wakeup_push, ContactRecord, ContactStore, EnvelopePayload,
+    FileMetaPlain, FileOfferPayload, GroupFileOfferPayload, GroupGossipEnvelope, GroupMember,
+    GroupRole, GroupState, GroupStore, GroupTopicKey, InviteTicket, NetworkMode, NodeConfig,
+    P2pNode, ReplayGuard, SeederInfo, SignedEnvelope, SignedGroupControl, Spake2Role,
+    Spake2Session, TransferSummary, WakeUpKind, WakeUpPayload, WireTransferStatus,
+    WrappedKeyEnvelope, WAKEUP_PUSH_SIZE,
 };
 pub use vault::{
     encrypt_file, encrypt_stream, hash_blob, FileCategory, MetadataQuery, TransferStatus,
