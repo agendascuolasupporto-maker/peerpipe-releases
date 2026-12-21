@@ -26,6 +26,15 @@ pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 /// Default Argon2id parallelism (lanes).
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
 
+/// Maximum permitted Argon2id memory cost when unprotecting untrusted envelopes (512 MiB).
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 512 * 1024;
+
+/// Maximum permitted Argon2id iteration count when unprotecting untrusted envelopes.
+pub const MAX_ARGON2_ITERATIONS: u32 = 16;
+
+/// Maximum permitted Argon2id parallelism (lanes) when unprotecting untrusted envelopes.
+pub const MAX_ARGON2_PARALLELISM: u32 = 16;
+
 /// Length of the random Argon2id salt in bytes.
 pub const PROTECTED_SEED_SALT_LEN: usize = 16;
 
@@ -183,7 +192,13 @@ fn derive_kek_argon2id(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
-    if m_cost_kib == 0 || t_cost == 0 || p_cost == 0 {
+    if m_cost_kib == 0
+        || m_cost_kib > MAX_ARGON2_MEMORY_KIB
+        || t_cost == 0
+        || t_cost > MAX_ARGON2_ITERATIONS
+        || p_cost == 0
+        || p_cost > MAX_ARGON2_PARALLELISM
+    {
         return Err(CryptoError::InvalidArgon2Params);
     }
 

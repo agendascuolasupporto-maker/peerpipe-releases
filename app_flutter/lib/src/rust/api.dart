@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `atomic_write`, `category_to_str`, `contact_to_dto`, `group_to_dto`, `internal_decrypt_wakeup`, `internal_get_file_size`, `internal_read_at`, `load_profile`, `parse_category`, `parse_hex_32`, `push_event`, `record_to_transfer_dto`, `record_to_vault_file_dto`, `save_profile`, `start_runtime`, `start_spake2`, `transfer_summary_to_dto`, `vault_status_to_dto`, `wire_status_to_dto`, `with_runtime`
+// These functions are ignored because they are not marked as `pub`: `atomic_write`, `category_to_str`, `contact_to_dto`, `finalize_init_vault`, `finish_unlock_vault`, `group_to_dto`, `internal_decrypt_wakeup`, `internal_get_file_size`, `internal_read_at`, `is_path_inside_dir`, `load_profile`, `parse_category`, `parse_hex_32`, `push_event`, `record_to_transfer_dto`, `record_to_vault_file_dto`, `save_profile`, `start_runtime`, `start_spake2`, `transfer_summary_to_dto`, `vault_status_to_dto`, `wire_status_to_dto`, `with_runtime`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ProfilePayload`, `RuntimeState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -17,12 +17,19 @@ part 'api.freezed.dart';
 Future<List<BridgeEventDto>> drainEvents() =>
     RustLib.instance.api.crateApiDrainEvents();
 
-/// Returns `true` if a vault seed exists inside `state_dir`.
+/// Returns `true` if a protected vault seed exists inside `state_dir`.
+///
+/// Never checks or accepts plaintext `seed.raw` files.
 Future<bool> vaultExists({required String stateDir}) =>
     RustLib.instance.api.crateApiVaultExists(stateDir: stateDir);
 
-/// Initializes a new vault, persists the seed (Argon2id-protected if `pin` is provided),
-/// writes an encrypted profile, starts the P2P node, and returns the public identity DTO.
+/// Initializes a new vault with zero plaintext seed material written to disk:
+/// - If `pin` is `Some(p)` non-empty: encrypts `DeviceRootSeed` with Argon2id (64 MiB, t=3, p=4)
+///   + `XChaCha20-Poly1305` into `seed.protected`.
+/// - If `pin` is `None` or empty:
+///   - On Windows: automatically protects `DeviceRootSeed` with Windows DPAPI into `seed.dpapi`.
+///   - On non-Windows (e.g. Android): returns an explicit error directing callers to provide a
+///     PIN or use `init_vault_with_wrap_key` backed by Android Keystore.
 Future<VaultIdentityDto> initVault({
   required String stateDir,
   required String nickname,
@@ -35,8 +42,22 @@ Future<VaultIdentityDto> initVault({
   offlineMode: offlineMode,
 );
 
-/// Unlocks an existing vault using `pin` (when protected), starts the P2P node, and returns the
-/// public identity DTO.
+/// Initializes a new vault whose `DeviceRootSeed` is wrapped with a caller-supplied 32-byte
+/// OS Keystore key (`XChaCha20-Poly1305` with AAD `b"P2PV-OSWRAP-V1"`) into `seed.wrapped`.
+Future<VaultIdentityDto> initVaultWithWrapKey({
+  required String stateDir,
+  required String nickname,
+  required List<int> wrapKey,
+  required bool offlineMode,
+}) => RustLib.instance.api.crateApiInitVaultWithWrapKey(
+  stateDir: stateDir,
+  nickname: nickname,
+  wrapKey: wrapKey,
+  offlineMode: offlineMode,
+);
+
+/// Unlocks an existing vault using `pin` (for `seed.protected`) or Windows DPAPI (for
+/// `seed.dpapi`). Never reads plaintext `seed.raw` files.
 Future<VaultIdentityDto> unlockVault({
   required String stateDir,
   String? pin,
@@ -44,6 +65,17 @@ Future<VaultIdentityDto> unlockVault({
 }) => RustLib.instance.api.crateApiUnlockVault(
   stateDir: stateDir,
   pin: pin,
+  offlineMode: offlineMode,
+);
+
+/// Unlocks an existing vault protected by `init_vault_with_wrap_key`.
+Future<VaultIdentityDto> unlockVaultWithWrapKey({
+  required String stateDir,
+  required List<int> wrapKey,
+  required bool offlineMode,
+}) => RustLib.instance.api.crateApiUnlockVaultWithWrapKey(
+  stateDir: stateDir,
+  wrapKey: wrapKey,
   offlineMode: offlineMode,
 );
 
@@ -88,7 +120,8 @@ Future<SpakeStartDto> spake2StartInitiator({required String passphrase}) =>
 Future<SpakeStartDto> spake2StartResponder({required String passphrase}) =>
     RustLib.instance.api.crateApiSpake2StartResponder(passphrase: passphrase);
 
-/// Processes the peer's SPAKE2 outbound message and returns our confirmation MAC + public keys.
+/// Processes the peer's SPAKE2 outbound message and returns our confirmation MAC bound to our
+/// local identity bundle (`node_id`, `sign_pubkey`, `dh_pubkey`, `direct_addrs`).
 Future<SpakeConfirmDto> spake2ProcessPeerMsg({
   required String sessionId,
   required String peerMsgB64,
@@ -97,8 +130,10 @@ Future<SpakeConfirmDto> spake2ProcessPeerMsg({
   peerMsgB64: peerMsgB64,
 );
 
-/// Verifies the peer's SPAKE2 confirmation MAC in constant time and persists the paired contact.
-/// Permanently terminates and removes the SPAKE2 session on the first failure (or completion).
+/// Verifies the peer's SPAKE2 confirmation MAC in constant time against the peer's canonical
+/// identity bundle (`node_id`, `sign_pubkey`, `dh_pubkey`, `direct_addrs`) and verifies that
+/// `peer_node_id` matches `peer_sign_pubkey_hex`. Permanently terminates and removes the SPAKE2
+/// session on the first failure (or completion).
 Future<ContactDto> spake2VerifyConfirm({
   required String sessionId,
   required String peerConfirmB64,

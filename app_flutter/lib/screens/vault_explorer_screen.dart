@@ -88,15 +88,42 @@ class _VaultExplorerScreenState extends State<VaultExplorerScreen> {
     );
     if (destUri == null || !mounted) return;
 
-    final safeName = file.displayName
+    if (destUri.scheme == 'content') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'La cartella selezionata usa un URI content:// (Android SAF) non '
+            'scrivibile direttamente come percorso filesystem. Scegli una '
+            'directory filesystem locale scrivibile.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (destUri.scheme != 'file' && destUri.scheme.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Schema URI di destinazione non supportato (${destUri.scheme}://). '
+            'Seleziona una directory filesystem scrivibile.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final sanitized = file.displayName
         .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
         .trim();
-    final targetName = safeName.isEmpty ? 'exported_file' : safeName;
+    final targetName =
+        (sanitized.isEmpty || sanitized == '.' || sanitized == '..')
+            ? 'exported_file'
+            : sanitized;
     final destDir = destUri.scheme == 'file'
         ? destUri.toFilePath()
         : destUri.toString();
-    final separator = destUri.scheme == 'file' ? Platform.pathSeparator : '/';
-    final destPath = '$destDir$separator$targetName';
+    final destPath = '$destDir${Platform.pathSeparator}$targetName';
 
     await widget.controller.exportVaultFile(
       fileIdHex: file.fileIdHex,

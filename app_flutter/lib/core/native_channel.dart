@@ -30,20 +30,25 @@ class OpenVaultFileResult {
 /// - Windows DPAPI seed protection
 /// - System Tray status & Toast notifications with Accetta/Rifiuta actions
 class NativeChannelService {
-  NativeChannelService({MethodChannel? channel})
-      : _channel = channel ?? const MethodChannel(_channelName) {
+  NativeChannelService({
+    MethodChannel? channel,
+    this._isWindowsOverride,
+    this._isAndroidOverride,
+  }) : _channel = channel ?? const MethodChannel(_channelName) {
     _channel.setMethodCallHandler(_handleIncomingCall);
   }
 
   static const String _channelName = 'com.p2pvault/native';
   final MethodChannel _channel;
+  final bool? _isWindowsOverride;
+  final bool? _isAndroidOverride;
   final StreamController<NativeActionEvent> _actionController =
       StreamController<NativeActionEvent>.broadcast();
 
   Stream<NativeActionEvent> get onNativeAction => _actionController.stream;
 
-  bool get isWindows => _safeIsWindows();
-  bool get isAndroid => _safeIsAndroid();
+  bool get isWindows => _isWindowsOverride ?? _safeIsWindows();
+  bool get isAndroid => _isAndroidOverride ?? _safeIsAndroid();
 
   static bool _safeIsWindows() {
     try {

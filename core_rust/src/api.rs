@@ -16,21 +16,24 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{DeviceRootSeed, ProtectedSeed, SymmetricKey};
 use crate::net::{
-    build_wakeup_push, now_unix_s, sender_id_hash, ContactRecord, GroupRole, GroupState,
-    InviteTicket, NodeConfig, P2pNode, Spake2Session, TransferSummary, WakeUpKind,
-    WireTransferStatus,
+    build_wakeup_push, canonical_identity_bundle, now_unix_s, sender_id_hash, ContactRecord,
+    GroupRole, GroupState, InviteTicket, NodeConfig, P2pNode, Spake2Session, TransferSummary,
+    WakeUpKind, WireTransferStatus,
 };
 use crate::vault::{
     validate_opaque_hex_id, FileCategory, TransferStatus, VaultRecord, NONCE_LEN, TAG_SIZE,
 };
 
-const PROTECTED_SEED_FILE: &str = "seed.vaultkey";
-const RAW_SEED_FILE: &str = "seed.raw";
+const PROTECTED_SEED_FILE: &str = "seed.protected";
+const DPAPI_SEED_FILE: &str = "seed.dpapi";
+const WRAPPED_SEED_FILE: &str = "seed.wrapped";
+const OS_WRAP_AAD: &[u8] = b"P2PV-OSWRAP-V1";
 const PROFILE_FILE: &str = "profile.vaultdb";
 const PROFILE_MAGIC: &[u8; 4] = b"P2VP";
 const PROFILE_VERSION: u8 = 1;
 const PROFILE_HEADER_LEN: usize = 8;
 const MAX_EVENT_QUEUE: usize = 512;
+const MAX_SPAKE2_SESSIONS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultIdentityDto {
@@ -160,6 +163,7 @@ struct ProfilePayload {
 struct RuntimeState {
     runtime: tokio::runtime::Runtime,
     node: P2pNode,
+    state_dir: PathBuf,
     nickname: String,
     has_pin: bool,
     created_at: u64,
@@ -188,21 +192,29 @@ pub fn drain_events() -> Vec<BridgeEventDto> {
     }
 }
 
-/// Returns `true` if a vault seed exists inside `state_dir`.
+/// Returns `true` if a protected vault seed exists inside `state_dir`.
+///
+/// Never checks or accepts plaintext `seed.raw` files.
 pub fn vault_exists(state_dir: String) -> bool {
     let dir = Path::new(&state_dir);
-    dir.join(PROTECTED_SEED_FILE).exists() || dir.join(RAW_SEED_FILE).exists()
+    dir.join(PROTECTED_SEED_FILE).exists()
+        || dir.join(DPAPI_SEED_FILE).exists()
+        || dir.join(WRAPPED_SEED_FILE).exists()
 }
 
-/// Initializes a new vault, persists the seed (Argon2id-protected if `pin` is provided),
-/// writes an encrypted profile, starts the P2P node, and returns the public identity DTO.
+/// Initializes a new vault with zero plaintext seed material written to disk:
+/// - If `pin` is `Some(p)` non-empty: encrypts `DeviceRootSeed` with Argon2id (64 MiB, t=3, p=4)
+///   + `XChaCha20-Poly1305` into `seed.protected`.
+/// - If `pin` is `None` or empty:
+///   - On Windows: automatically protects `DeviceRootSeed` with Windows DPAPI into `seed.dpapi`.
+///   - On non-Windows (e.g. Android): returns an explicit error directing callers to provide a
+///     PIN or use `init_vault_with_wrap_key` backed by Android Keystore.
 pub fn init_vault(
     state_dir: String,
     nickname: String,
     pin: Option<String>,
     offline_mode: bool,
 ) -> Result<VaultIdentityDto, String> {
-    // Cleanly close any previously unlocked runtime before re-initializing.
     let _ = lock_vault();
 
     let dir = PathBuf::from(&state_dir);
@@ -217,32 +229,101 @@ pub fn init_vault(
                 .to_cbor()
                 .map_err(|e| format!("serialize seed failed: {e}"))?;
             atomic_write(&dir.join(PROTECTED_SEED_FILE), &cbor)?;
-            let _ = fs::remove_file(dir.join(RAW_SEED_FILE));
+            let _ = fs::remove_file(dir.join(DPAPI_SEED_FILE));
+            let _ = fs::remove_file(dir.join(WRAPPED_SEED_FILE));
             true
         }
         _ => {
-            atomic_write(&dir.join(RAW_SEED_FILE), seed.as_bytes())?;
-            let _ = fs::remove_file(dir.join(PROTECTED_SEED_FILE));
-            false
+            #[cfg(windows)]
+            {
+                crate::fs_windows::dpapi::DpapiKeystore::save_protected_seed(
+                    &dir.join(DPAPI_SEED_FILE),
+                    &seed,
+                )
+                .map_err(|e| format!("DPAPI protect seed failed: {e}"))?;
+                let _ = fs::remove_file(dir.join(PROTECTED_SEED_FILE));
+                let _ = fs::remove_file(dir.join(WRAPPED_SEED_FILE));
+                false
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(
+                    "PIN obbligatorio senza Keystore esterno: usa init_vault_with_wrap_key o imposta un PIN."
+                        .to_string(),
+                );
+            }
         }
     };
 
+    finalize_init_vault(seed, dir, nickname, has_pin, offline_mode)
+}
+
+/// Initializes a new vault whose `DeviceRootSeed` is wrapped with a caller-supplied 32-byte
+/// OS Keystore key (`XChaCha20-Poly1305` with AAD `b"P2PV-OSWRAP-V1"`) into `seed.wrapped`.
+pub fn init_vault_with_wrap_key(
+    state_dir: String,
+    nickname: String,
+    wrap_key: Vec<u8>,
+    offline_mode: bool,
+) -> Result<VaultIdentityDto, String> {
+    let wrap_key = Zeroizing::new(wrap_key);
+    let key_bytes: [u8; 32] = wrap_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| "wrap_key must be exactly 32 bytes".to_string())?;
+
+    let _ = lock_vault();
+
+    let dir = PathBuf::from(&state_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create state dir: {e}"))?;
+
+    let seed = DeviceRootSeed::generate();
+    let mut nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+
+    let cipher = XChaCha20Poly1305::new((&key_bytes).into());
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: seed.as_bytes(),
+                aad: OS_WRAP_AAD,
+            },
+        )
+        .map_err(|_| "failed to wrap seed".to_string())?;
+
+    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    atomic_write(&dir.join(WRAPPED_SEED_FILE), &out)?;
+    let _ = fs::remove_file(dir.join(PROTECTED_SEED_FILE));
+    let _ = fs::remove_file(dir.join(DPAPI_SEED_FILE));
+
+    finalize_init_vault(seed, dir, nickname, false, offline_mode)
+}
+
+fn finalize_init_vault(
+    seed: DeviceRootSeed,
+    dir: PathBuf,
+    nickname: String,
+    has_pin: bool,
+    offline_mode: bool,
+) -> Result<VaultIdentityDto, String> {
     let created_at = now_unix_s();
     let keys = seed
         .derive_keys()
         .map_err(|e| format!("key derivation failed: {e}"))?;
     let profile = ProfilePayload {
-        nickname: nickname.clone(),
+        nickname,
         has_pin,
         created_at,
     };
     save_profile(&dir.join(PROFILE_FILE), &keys.vault_db_key, &profile)?;
-
     start_runtime(seed, dir, profile, offline_mode)
 }
 
-/// Unlocks an existing vault using `pin` (when protected), starts the P2P node, and returns the
-/// public identity DTO.
+/// Unlocks an existing vault using `pin` (for `seed.protected`) or Windows DPAPI (for
+/// `seed.dpapi`). Never reads plaintext `seed.raw` files.
 pub fn unlock_vault(
     state_dir: String,
     pin: Option<String>,
@@ -250,7 +331,8 @@ pub fn unlock_vault(
 ) -> Result<VaultIdentityDto, String> {
     let dir = PathBuf::from(&state_dir);
     let seed_protected = dir.join(PROTECTED_SEED_FILE);
-    let seed_raw = dir.join(RAW_SEED_FILE);
+    let seed_dpapi = dir.join(DPAPI_SEED_FILE);
+    let seed_wrapped = dir.join(WRAPPED_SEED_FILE);
 
     let (seed, has_pin) = if seed_protected.exists() {
         let pass = pin
@@ -264,18 +346,80 @@ pub fn unlock_vault(
             .unprotect(pass)
             .map_err(|_| "invalid PIN or corrupted vault seed".to_string())?;
         (seed, true)
-    } else if seed_raw.exists() {
-        let bytes =
-            Zeroizing::new(fs::read(&seed_raw).map_err(|e| format!("failed to read seed: {e}"))?);
-        let raw: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "corrupted raw seed length".to_string())?;
-        (DeviceRootSeed::from_bytes(raw), false)
+    } else if seed_dpapi.exists() {
+        #[cfg(windows)]
+        {
+            let seed = crate::fs_windows::dpapi::DpapiKeystore::load_protected_seed(&seed_dpapi)
+                .map_err(|_| "DPAPI failed to unprotect vault seed".to_string())?;
+            (seed, false)
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("seed.dpapi can only be unlocked on Windows".to_string());
+        }
+    } else if seed_wrapped.exists() {
+        return Err(
+            "vault seed is OS-wrapped; use unlock_vault_with_wrap_key".to_string(),
+        );
     } else {
-        return Err("no vault found in state_dir".to_string());
+        return Err("no protected vault found in state_dir".to_string());
     };
 
+    finish_unlock_vault(seed, dir, has_pin, offline_mode)
+}
+
+/// Unlocks an existing vault protected by `init_vault_with_wrap_key`.
+pub fn unlock_vault_with_wrap_key(
+    state_dir: String,
+    wrap_key: Vec<u8>,
+    offline_mode: bool,
+) -> Result<VaultIdentityDto, String> {
+    let wrap_key = Zeroizing::new(wrap_key);
+    let key_bytes: [u8; 32] = wrap_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| "wrap_key must be exactly 32 bytes".to_string())?;
+
+    let dir = PathBuf::from(&state_dir);
+    let seed_wrapped = dir.join(WRAPPED_SEED_FILE);
+    if !seed_wrapped.exists() {
+        return Err("no wrapped vault seed found in state_dir".to_string());
+    }
+
+    let raw = Zeroizing::new(
+        fs::read(&seed_wrapped).map_err(|e| format!("failed to read wrapped seed: {e}"))?,
+    );
+    if raw.len() != NONCE_LEN + 32 + TAG_SIZE {
+        return Err("corrupted wrapped seed length".to_string());
+    }
+    let nonce = &raw[..NONCE_LEN];
+    let ciphertext = &raw[NONCE_LEN..];
+
+    let cipher = XChaCha20Poly1305::new((&key_bytes).into());
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: OS_WRAP_AAD,
+                },
+            )
+            .map_err(|_| "invalid wrap_key or corrupted wrapped seed".to_string())?,
+    );
+    let mut seed_arr = Zeroizing::new([0u8; 32]);
+    seed_arr.copy_from_slice(&plain);
+    let seed = DeviceRootSeed::from_bytes(*seed_arr);
+
+    finish_unlock_vault(seed, dir, false, offline_mode)
+}
+
+fn finish_unlock_vault(
+    seed: DeviceRootSeed,
+    dir: PathBuf,
+    has_pin: bool,
+    offline_mode: bool,
+) -> Result<VaultIdentityDto, String> {
     let keys = seed
         .derive_keys()
         .map_err(|e| format!("key derivation failed: {e}"))?;
@@ -330,6 +474,7 @@ fn start_runtime(
     *guard = Some(RuntimeState {
         runtime,
         node,
+        state_dir,
         nickname: profile.nickname,
         has_pin: profile.has_pin,
         created_at: profile.created_at,
@@ -466,6 +611,11 @@ fn start_spake2(initiator: bool, passphrase: &str) -> Result<SpakeStartDto, Stri
     let mut sessions = SPAKE2_SESSIONS
         .lock()
         .map_err(|_| "SPAKE2 session lock poisoned".to_string())?;
+    // Prune expired or terminated sessions and enforce an upper cap.
+    sessions.retain(|_, s| !s.is_terminated() && now < s.expires_at());
+    if sessions.len() >= MAX_SPAKE2_SESSIONS {
+        return Err("too many active SPAKE2 sessions".to_string());
+    }
     sessions.insert(session_id.clone(), session);
 
     Ok(SpakeStartDto {
@@ -475,7 +625,8 @@ fn start_spake2(initiator: bool, passphrase: &str) -> Result<SpakeStartDto, Stri
     })
 }
 
-/// Processes the peer's SPAKE2 outbound message and returns our confirmation MAC + public keys.
+/// Processes the peer's SPAKE2 outbound message and returns our confirmation MAC bound to our
+/// local identity bundle (`node_id`, `sign_pubkey`, `dh_pubkey`, `direct_addrs`).
 pub fn spake2_process_peer_msg(
     session_id: String,
     peer_msg_b64: String,
@@ -484,6 +635,24 @@ pub fn spake2_process_peer_msg(
         .decode(peer_msg_b64.trim())
         .map_err(|_| "invalid Base64URL peer message".to_string())?;
 
+    let (node_id_hex, sign_pubkey, dh_pubkey, direct_addrs) = with_runtime(|s| {
+        let addrs: Vec<String> = s
+            .node
+            .direct_addrs()
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect();
+        Ok((
+            hex::encode(s.node.node_id()),
+            s.node.sign_pubkey(),
+            s.node.dh_pubkey(),
+            addrs,
+        ))
+    })?;
+
+    let own_bundle =
+        canonical_identity_bundle(&node_id_hex, &sign_pubkey, &dh_pubkey, &direct_addrs);
+
     let confirm_mac = {
         let mut sessions = SPAKE2_SESSIONS
             .lock()
@@ -491,7 +660,7 @@ pub fn spake2_process_peer_msg(
         let session = sessions
             .get_mut(&session_id)
             .ok_or_else(|| "SPAKE2 session not found".to_string())?;
-        match session.finish_exchange(&peer_msg, now_unix_s()) {
+        match session.finish_exchange_with_identity(&peer_msg, &own_bundle, now_unix_s()) {
             Ok(mac) => mac,
             Err(err) => {
                 sessions.remove(&session_id);
@@ -500,26 +669,20 @@ pub fn spake2_process_peer_msg(
         }
     };
 
-    with_runtime(|s| {
-        let direct_addrs = s
-            .node
-            .direct_addrs()
-            .into_iter()
-            .map(|a| a.to_string())
-            .collect();
-        Ok(SpakeConfirmDto {
-            session_id,
-            confirm_mac_b64: URL_SAFE_NO_PAD.encode(confirm_mac),
-            sign_pubkey_hex: hex::encode(s.node.sign_pubkey()),
-            dh_pubkey_hex: hex::encode(s.node.dh_pubkey()),
-            node_id: hex::encode(s.node.node_id()),
-            direct_addrs,
-        })
+    Ok(SpakeConfirmDto {
+        session_id,
+        confirm_mac_b64: URL_SAFE_NO_PAD.encode(confirm_mac),
+        sign_pubkey_hex: hex::encode(sign_pubkey),
+        dh_pubkey_hex: hex::encode(dh_pubkey),
+        node_id: node_id_hex,
+        direct_addrs,
     })
 }
 
-/// Verifies the peer's SPAKE2 confirmation MAC in constant time and persists the paired contact.
-/// Permanently terminates and removes the SPAKE2 session on the first failure (or completion).
+/// Verifies the peer's SPAKE2 confirmation MAC in constant time against the peer's canonical
+/// identity bundle (`node_id`, `sign_pubkey`, `dh_pubkey`, `direct_addrs`) and verifies that
+/// `peer_node_id` matches `peer_sign_pubkey_hex`. Permanently terminates and removes the SPAKE2
+/// session on the first failure (or completion).
 pub fn spake2_verify_confirm(
     session_id: String,
     peer_confirm_b64: String,
@@ -529,6 +692,15 @@ pub fn spake2_verify_confirm(
     peer_dh_pubkey_hex: String,
     direct_addrs: Vec<String>,
 ) -> Result<ContactDto, String> {
+    let mut session = {
+        let mut sessions = SPAKE2_SESSIONS
+            .lock()
+            .map_err(|_| "SPAKE2 session lock poisoned".to_string())?;
+        sessions
+            .remove(&session_id)
+            .ok_or_else(|| "SPAKE2 session not found or already terminated".to_string())?
+    };
+
     let peer_mac_vec = URL_SAFE_NO_PAD
         .decode(peer_confirm_b64.trim())
         .map_err(|_| "invalid Base64URL confirmation MAC".to_string())?;
@@ -540,17 +712,22 @@ pub fn spake2_verify_confirm(
     let sign_pubkey = parse_hex_32(&peer_sign_pubkey_hex)?;
     let dh_pubkey = parse_hex_32(&peer_dh_pubkey_hex)?;
 
-    let mut session = {
-        let mut sessions = SPAKE2_SESSIONS
-            .lock()
-            .map_err(|_| "SPAKE2 session lock poisoned".to_string())?;
-        sessions
-            .remove(&session_id)
-            .ok_or_else(|| "SPAKE2 session not found or already terminated".to_string())?
-    };
+    // Strictly verify that peer_node_id matches the peer's Ed25519 sign_pubkey.
+    let _iroh_pk = iroh::PublicKey::from_bytes(&sign_pubkey)
+        .map_err(|_| "invalid peer Ed25519 public key".to_string())?;
+    if node_id != sign_pubkey {
+        return Err("peer_node_id does not match peer_sign_pubkey".to_string());
+    }
+
+    let peer_bundle = canonical_identity_bundle(
+        &hex::encode(node_id),
+        &sign_pubkey,
+        &dh_pubkey,
+        &direct_addrs,
+    );
 
     let _session_key = session
-        .verify_peer_mac(&peer_mac, now_unix_s())
+        .verify_peer_mac_with_identity(&peer_mac, &peer_bundle, now_unix_s())
         .map_err(|e| format!("SPAKE2 confirmation failed: {e}"))?;
 
     let contact = ContactRecord {
@@ -831,6 +1008,10 @@ pub fn export_vault_file(
     let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
     let path = PathBuf::from(&dest_path);
     with_runtime(|s| {
+        // Reject exporting decrypted plaintext inside the encrypted vault state_dir.
+        if is_path_inside_dir(&path, &s.state_dir) {
+            return Err("export blocked: destination must be outside vault state_dir".to_string());
+        }
         s.runtime
             .block_on(s.node.decrypt_vault_file(&file_id, &path))
             .map_err(|e| format!("export failed: {e}"))?;
@@ -1131,7 +1312,10 @@ fn load_profile(path: &Path, db_key: &SymmetricKey) -> Result<ProfilePayload, St
         return Err("corrupted profile file".to_string());
     }
     let header = &raw[0..PROFILE_HEADER_LEN];
-    if &header[0..4] != PROFILE_MAGIC || header[4] != PROFILE_VERSION {
+    if &header[0..4] != PROFILE_MAGIC
+        || header[4] != PROFILE_VERSION
+        || header[5..8].iter().any(|&b| b != 0)
+    {
         return Err("invalid profile header".to_string());
     }
     let nonce = &raw[PROFILE_HEADER_LEN..PROFILE_HEADER_LEN + NONCE_LEN];
@@ -1180,6 +1364,26 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             Err(err)
         }
     }
+}
+
+fn is_path_inside_dir(target: &Path, dir: &Path) -> bool {
+    let norm_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(canon_target) = fs::canonicalize(target) {
+        return canon_target.starts_with(&norm_dir);
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.starts_with(&norm_dir);
+        }
+    }
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    abs_target.starts_with(&norm_dir)
 }
 
 fn parse_hex_32(input: &str) -> Result<[u8; 32], String> {

@@ -60,6 +60,15 @@ class P2pVaultBridge {
     std::string file_id_hex;
   };
 
+  // Shared across WinRT toast callbacks (MTA thread) and UI thread so no raw
+  // `this` pointer ever escapes into asynchronous callbacks (prevents TOCTOU/UAF).
+  struct ActionSink {
+    std::mutex mutex;
+    std::queue<PendingAction> queue;
+    HWND hwnd = nullptr;
+    bool alive = true;
+  };
+
   struct CoreRustFunctions {
     using IsWinFspFn = int(__cdecl*)();
     using DpapiTransformFn = int(__cdecl*)(const unsigned char*, size_t,
@@ -128,10 +137,7 @@ class P2pVaultBridge {
   std::vector<std::wstring> tracked_temp_files_;
   std::vector<std::wstring> tracked_temp_dirs_;
 
-  std::mutex action_mutex_;
-  std::queue<PendingAction> pending_actions_;
-  std::shared_ptr<std::atomic<bool>> alive_flag_ =
-      std::make_shared<std::atomic<bool>>(true);
+  std::shared_ptr<ActionSink> action_sink_ = std::make_shared<ActionSink>();
   bool shutdown_ = false;
 };
 

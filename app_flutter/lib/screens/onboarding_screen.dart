@@ -133,8 +133,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           SwitchListTile.adaptive(
                             contentPadding: EdgeInsets.zero,
                             title: const Text('Proteggi il vault con PIN'),
-                            subtitle: const Text(
-                              'Cifra il seed locale con Argon2id',
+                            subtitle: Text(
+                              _usePin
+                                  ? 'Cifra il seed locale con Argon2id'
+                                  : 'Senza PIN, la chiave del vault viene protetta dal keystore hardware/OS (Android Keystore o Windows DPAPI).',
                             ),
                             value: _usePin,
                             onChanged: (bool value) {

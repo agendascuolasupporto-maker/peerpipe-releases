@@ -45,7 +45,10 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <!-- UnifiedPush connector receiver for encrypted 256-byte WakeUpPush packets -->
+        <!-- UnifiedPush connector receiver for encrypted 256-byte WakeUpPush packets.
+             exported="true" is required for external distributor broadcasts; lifecycle events
+             (NEW_ENDPOINT/UNREGISTERED/REGISTRATION_FAILED) are fail-closed and require a
+             matching app-initiated instance token (plus sentFromPackage match on API 34+). -->
         <receiver
             android:name=".WakeUpPushReceiver"
             android:exported="true">

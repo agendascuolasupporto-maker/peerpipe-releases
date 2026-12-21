@@ -204,6 +204,37 @@ pub enum Spake2Role {
     Responder,
 }
 
+/// Builds a deterministic, length-prefixed canonical identity bundle covering the peer's
+/// `node_id`, Ed25519 `sign_pubkey`, X25519 `dh_pubkey`, and sorted `direct_addrs`.
+///
+/// Bound inside SPAKE2 confirmation MACs so a MitM cannot substitute peer keys or addresses.
+pub fn canonical_identity_bundle(
+    node_id: &str,
+    sign_pubkey: &[u8; 32],
+    dh_pubkey: &[u8; 32],
+    direct_addrs: &[String],
+) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"p2pvault/v1/spake2/identity-bundle";
+    let mut addrs: Vec<&str> = direct_addrs.iter().map(|s| s.trim()).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+
+    let node_id_bytes = node_id.trim().as_bytes();
+    let mut out = Vec::with_capacity(DOMAIN.len() + 4 + node_id_bytes.len() + 64 + 4 + addrs.len() * 24);
+    out.extend_from_slice(DOMAIN);
+    out.extend_from_slice(&(node_id_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(node_id_bytes);
+    out.extend_from_slice(sign_pubkey);
+    out.extend_from_slice(dh_pubkey);
+    out.extend_from_slice(&(addrs.len() as u32).to_be_bytes());
+    for addr in addrs {
+        let ab = addr.as_bytes();
+        out.extend_from_slice(&(ab.len() as u32).to_be_bytes());
+        out.extend_from_slice(ab);
+    }
+    out
+}
+
 /// Normalizes a human-entered short pairing code before Argon2id hardening:
 /// 1. Applies Unicode NFC normalization.
 /// 2. Trims leading/trailing whitespace.
@@ -364,10 +395,22 @@ impl Spake2Session {
     }
 
     /// Completes the SPAKE2 key exchange with `peer_msg`, derives session and confirmation MAC keys,
-    /// and returns this side's 32-byte `HMAC-SHA256` confirmation MAC.
+    /// and returns this side's 32-byte `HMAC-SHA256` confirmation MAC (without identity bundle).
     pub fn finish_exchange(
         &mut self,
         peer_msg: &[u8],
+        now_unix_s: u64,
+    ) -> Result<[u8; 32], NetError> {
+        self.finish_exchange_with_identity(peer_msg, &[], now_unix_s)
+    }
+
+    /// Completes the SPAKE2 key exchange with `peer_msg`, derives session and confirmation MAC keys,
+    /// and returns this side's 32-byte `HMAC-SHA256` confirmation MAC authenticating both the
+    /// SPAKE2 transcript, this side's role label, and `own_identity_bundle`.
+    pub fn finish_exchange_with_identity(
+        &mut self,
+        peer_msg: &[u8],
+        own_identity_bundle: &[u8],
         now_unix_s: u64,
     ) -> Result<[u8; 32], NetError> {
         self.check_active(now_unix_s)?;
@@ -425,7 +468,7 @@ impl Spake2Session {
             Spake2Role::Initiator => &initiator_mac_key,
             Spake2Role::Responder => &responder_mac_key,
         };
-        let own_mac = compute_confirm_mac(own_mac_key, &transcript)?;
+        let own_mac = compute_confirm_mac(own_mac_key, self.role, &transcript, own_identity_bundle)?;
 
         self.derived = Some(DerivedMacMaterial {
             session_key: *session_key,
@@ -437,14 +480,25 @@ impl Spake2Session {
         Ok(own_mac)
     }
 
-    /// Verifies the peer's confirmation MAC in constant time.
+    /// Verifies the peer's confirmation MAC in constant time (without identity bundle).
+    pub fn verify_peer_mac(
+        &mut self,
+        peer_mac: &[u8; 32],
+        now_unix_s: u64,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, NetError> {
+        self.verify_peer_mac_with_identity(peer_mac, &[], now_unix_s)
+    }
+
+    /// Verifies the peer's confirmation MAC in constant time, authenticating the peer's role label,
+    /// the SPAKE2 transcript, and `peer_identity_bundle`.
     ///
     /// On the **first** failure, this session is permanently terminated and all derived key
     /// material is zeroized immediately; every subsequent call returns `SessionTerminated`.
     /// On success, the session is closed as single-use and the 32-byte session key is returned.
-    pub fn verify_peer_mac(
+    pub fn verify_peer_mac_with_identity(
         &mut self,
         peer_mac: &[u8; 32],
+        peer_identity_bundle: &[u8],
         now_unix_s: u64,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, NetError> {
         self.check_active(now_unix_s)?;
@@ -454,11 +508,16 @@ impl Spake2Session {
                 .derived
                 .as_ref()
                 .ok_or(NetError::InvalidSessionState("exchange not yet completed"))?;
-            let peer_mac_key = match self.role {
-                Spake2Role::Initiator => &derived.responder_mac_key,
-                Spake2Role::Responder => &derived.initiator_mac_key,
+            let (peer_role, peer_mac_key) = match self.role {
+                Spake2Role::Initiator => (Spake2Role::Responder, &derived.responder_mac_key),
+                Spake2Role::Responder => (Spake2Role::Initiator, &derived.initiator_mac_key),
             };
-            let mac = compute_confirm_mac(peer_mac_key, &derived.transcript)?;
+            let mac = compute_confirm_mac(
+                peer_mac_key,
+                peer_role,
+                &derived.transcript,
+                peer_identity_bundle,
+            )?;
             (mac, Zeroizing::new(derived.session_key))
         };
 
@@ -489,10 +548,23 @@ impl Spake2Session {
     }
 }
 
-fn compute_confirm_mac(key: &[u8; KEY_LEN], transcript: &[u8]) -> Result<[u8; 32], NetError> {
+fn compute_confirm_mac(
+    key: &[u8; KEY_LEN],
+    role: Spake2Role,
+    transcript: &[u8],
+    identity_bundle: &[u8],
+) -> Result<[u8; 32], NetError> {
+    let role_tag: &[u8] = match role {
+        Spake2Role::Initiator => b"initiator",
+        Spake2Role::Responder => b"responder",
+    };
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).map_err(|_| NetError::Spake2Failed)?;
     mac.update(SPAKE2_CONFIRM_DOMAIN);
+    mac.update(role_tag);
+    mac.update(&(transcript.len() as u32).to_be_bytes());
     mac.update(transcript);
+    mac.update(&(identity_bundle.len() as u32).to_be_bytes());
+    mac.update(identity_bundle);
     let result = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
     out.copy_from_slice(&result);

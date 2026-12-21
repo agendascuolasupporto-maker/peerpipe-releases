@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -426,8 +426,20 @@ impl SignedGroupControl {
             self.timestamp_unix_s,
             &self.action,
         )?;
-        vk.verify(&input, &sig)
+        vk.verify_strict(&input, &sig)
             .map_err(|_| NetError::InvalidSignature)
+    }
+
+    pub fn to_cbor(&self) -> Result<Vec<u8>, NetError> {
+        let mut out = Vec::new();
+        ciborium::into_writer(self, &mut out)
+            .map_err(|e| NetError::SerializationFailed(e.to_string()))?;
+        Ok(out)
+    }
+
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, NetError> {
+        ciborium::from_reader(bytes)
+            .map_err(|e| NetError::DeserializationFailed(e.to_string()))
     }
 }
 
@@ -954,7 +966,7 @@ pub fn open_group_gossip(
         inner.timestamp_unix_s,
         &inner.payload,
     )?;
-    vk.verify(&sign_input, &sig)
+    vk.verify_strict(&sign_input, &sig)
         .map_err(|_| NetError::InvalidSignature)?;
 
     replay_guard.check_and_insert(

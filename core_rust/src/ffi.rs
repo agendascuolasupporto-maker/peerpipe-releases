@@ -5,7 +5,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use zeroize::Zeroizing;
 
 use crate::api::{internal_decrypt_wakeup, internal_get_file_size, internal_read_at};
+use crate::net::WAKEUP_PUSH_SIZE;
 use crate::vault::validate_opaque_hex_id;
+
+/// Maximum permitted plaintext read size per single C-ABI `p2pvault_read_at` call (16 MiB).
+pub const MAX_FFI_READ_LEN: usize = 16 * 1024 * 1024;
 
 /// FFI return codes (never leak secrets or plaintext filenames).
 pub const FFI_OK: i32 = 0;
@@ -117,6 +121,15 @@ pub unsafe extern "C" fn p2pvault_read_at(
             return FFI_ERR_INVALID_ARG;
         }
         let capacity = unsafe { *out_len };
+        if (len as usize) > MAX_FFI_READ_LEN {
+            set_last_error("requested read length exceeds limit");
+            return FFI_ERR_INVALID_ARG;
+        }
+        if (len as usize) > capacity {
+            unsafe { *out_len = len as usize };
+            set_last_error("output buffer too small");
+            return FFI_ERR_BUFFER_TOO_SMALL;
+        }
         if capacity > 0 && out_buf.is_null() {
             set_last_error("null output buffer with non-zero capacity");
             return FFI_ERR_INVALID_ARG;
@@ -176,6 +189,10 @@ pub unsafe extern "C" fn p2pvault_decrypt_wakeup(
             || out_epoch.is_null()
         {
             set_last_error("null pointer argument");
+            return FFI_ERR_INVALID_ARG;
+        }
+        if packet_len != WAKEUP_PUSH_SIZE {
+            set_last_error("invalid wakeup push packet length");
             return FFI_ERR_INVALID_ARG;
         }
         let packet = unsafe { std::slice::from_raw_parts(packet_ptr, packet_len) };

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -107,12 +108,42 @@ class VaultController extends ChangeNotifier {
   }) async {
     return _runBusy(() async {
       _offlineMode = offlineMode;
-      final id = await _bridge.initVault(
-        stateDir: stateDir,
-        nickname: nickname,
-        pin: pin,
-        offlineMode: offlineMode,
-      );
+      final normalizedPin = (pin != null && pin.isNotEmpty) ? pin : null;
+      final VaultIdentity id;
+
+      if (normalizedPin != null || _nativeChannel.isWindows) {
+        // Argon2id (PIN) on all platforms, or Windows DPAPI when PIN is omitted.
+        id = await _bridge.initVault(
+          stateDir: stateDir,
+          nickname: nickname,
+          pin: normalizedPin,
+          offlineMode: offlineMode,
+        );
+      } else {
+        // Android / non-Windows without PIN: protect a 32-byte wrapKey via OS Keystore.
+        final rng = Random.secure();
+        final wrapKey = Uint8List.fromList(
+          List<int>.generate(32, (_) => rng.nextInt(256)),
+        );
+        try {
+          final saved = await _nativeChannel.saveProtectedSeed(wrapKey);
+          if (!saved) {
+            throw const VaultBridgeException(
+              'Impossibile proteggere la chiave del vault nel keystore hardware. '
+              'Imposta un PIN locale per continuare in sicurezza.',
+            );
+          }
+          id = await _bridge.initVaultWithWrapKey(
+            stateDir: stateDir,
+            nickname: nickname,
+            wrapKey: wrapKey,
+            offlineMode: offlineMode,
+          );
+        } finally {
+          wrapKey.fillRange(0, wrapKey.length, 0);
+        }
+      }
+
       _identity = id;
       _vaultExists = true;
       _isUnlocked = true;
@@ -129,11 +160,36 @@ class VaultController extends ChangeNotifier {
   }) async {
     return _runBusy(() async {
       _offlineMode = offlineMode;
-      final id = await _bridge.unlockVault(
-        stateDir: stateDir,
-        pin: pin,
-        offlineMode: offlineMode,
-      );
+      final normalizedPin = (pin != null && pin.isNotEmpty) ? pin : null;
+      final VaultIdentity id;
+
+      if (normalizedPin != null || _nativeChannel.isWindows) {
+        id = await _bridge.unlockVault(
+          stateDir: stateDir,
+          pin: normalizedPin,
+          offlineMode: offlineMode,
+        );
+      } else {
+        final rawKey = await _nativeChannel.loadProtectedSeed();
+        if (rawKey == null || rawKey.length != 32) {
+          throw const VaultBridgeException(
+            'Chiave protetta non trovata nel keystore di sistema. '
+            'Inserisci il PIN per sbloccare il vault.',
+          );
+        }
+        final wrapKey = Uint8List.fromList(rawKey);
+        try {
+          rawKey.fillRange(0, rawKey.length, 0);
+          id = await _bridge.unlockVaultWithWrapKey(
+            stateDir: stateDir,
+            wrapKey: wrapKey,
+            offlineMode: offlineMode,
+          );
+        } finally {
+          wrapKey.fillRange(0, wrapKey.length, 0);
+        }
+      }
+
       _identity = id;
       _isUnlocked = true;
       _nodeOnline = true;

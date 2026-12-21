@@ -197,12 +197,13 @@ bool CheckWinFspRegistryAndPaths() {
     if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &key) ==
         ERROR_SUCCESS) {
       wchar_t install_dir[MAX_PATH]{};
-      DWORD size = sizeof(install_dir);
+      DWORD size = static_cast<DWORD>(sizeof(install_dir) - sizeof(wchar_t));
       DWORD type = 0;
       const LONG res = ::RegQueryValueExW(key, L"InstallDir", nullptr, &type,
                                           reinterpret_cast<LPBYTE>(install_dir),
                                           &size);
       ::RegCloseKey(key);
+      install_dir[MAX_PATH - 1] = L'\0';
       if (res == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) {
         std::wstring path(install_dir);
         while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) {
@@ -410,6 +411,7 @@ class HStringRef {
 P2pVaultBridge::P2pVaultBridge(HWND hwnd, flutter::BinaryMessenger* messenger,
                                SystemTray* system_tray)
     : hwnd_(hwnd), system_tray_(system_tray) {
+  action_sink_->hwnd = hwnd;
   EnsureAppUserModelIdRegistered();
   LoadCoreRustDll();
 
@@ -432,8 +434,10 @@ void P2pVaultBridge::Shutdown() {
     return;
   }
   shutdown_ = true;
-  if (alive_flag_) {
-    alive_flag_->store(false);
+  if (action_sink_) {
+    std::lock_guard<std::mutex> lock(action_sink_->mutex);
+    action_sink_->alive = false;
+    action_sink_->hwnd = nullptr;
   }
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
@@ -517,20 +521,25 @@ void P2pVaultBridge::EmitNativeAction(const std::string& action,
 
 void P2pVaultBridge::EnqueueNativeAction(const std::string& action,
                                          const std::string& file_id_hex) {
-  {
-    std::lock_guard<std::mutex> lock(action_mutex_);
-    pending_actions_.push(PendingAction{action, file_id_hex});
+  HWND target_hwnd = nullptr;
+  if (action_sink_) {
+    std::lock_guard<std::mutex> lock(action_sink_->mutex);
+    if (!action_sink_->alive) {
+      return;
+    }
+    action_sink_->queue.push(PendingAction{action, file_id_hex});
+    target_hwnd = action_sink_->hwnd;
   }
-  if (hwnd_ != nullptr) {
-    ::PostMessageW(hwnd_, kNativeActionMessage, 0, 0);
+  if (target_hwnd != nullptr) {
+    ::PostMessageW(target_hwnd, kNativeActionMessage, 0, 0);
   }
 }
 
 void P2pVaultBridge::DrainPendingActions() {
   std::queue<PendingAction> local;
-  {
-    std::lock_guard<std::mutex> lock(action_mutex_);
-    std::swap(local, pending_actions_);
+  if (action_sink_) {
+    std::lock_guard<std::mutex> lock(action_sink_->mutex);
+    std::swap(local, action_sink_->queue);
   }
   while (!local.empty()) {
     PendingAction item = std::move(local.front());
@@ -1072,14 +1081,18 @@ bool P2pVaultBridge::ShowToastNotification(const std::wstring& title,
   }
 
   if (show_transfer_actions && !file_id_hex.empty()) {
-    P2pVaultBridge* self = this;
-    HWND target_hwnd = hwnd_;
-    std::shared_ptr<std::atomic<bool>> alive = alive_flag_;
+    std::shared_ptr<ActionSink> sink = action_sink_;
     auto handler = Callback<ToastActivatedHandler>(
-        [self, target_hwnd, alive](IToastNotification* /*sender*/,
-                                   IInspectable* args) -> HRESULT {
-          if (!alive || !alive->load() || args == nullptr) {
+        [sink](IToastNotification* /*sender*/,
+               IInspectable* args) -> HRESULT {
+          if (!sink || args == nullptr) {
             return S_OK;
+          }
+          {
+            std::lock_guard<std::mutex> lock(sink->mutex);
+            if (!sink->alive) {
+              return S_OK;
+            }
           }
           ComPtr<IToastActivatedEventArgs> activated_args;
           if (FAILED(args->QueryInterface(IID_PPV_ARGS(&activated_args)))) {
@@ -1098,9 +1111,18 @@ bool P2pVaultBridge::ShowToastNotification(const std::wstring& title,
           const std::string action = ExtractQueryParam(arg_str, L"action");
           const std::string id = ExtractQueryParam(arg_str, L"fileId");
           if ((action == "accept_transfer" || action == "reject_transfer") &&
-              IsValidOpaqueHexId(id) && alive->load()) {
-            self->EnqueueNativeAction(action, id);
+              IsValidOpaqueHexId(id)) {
+            HWND target_hwnd = nullptr;
+            {
+              std::lock_guard<std::mutex> lock(sink->mutex);
+              if (!sink->alive) {
+                return S_OK;
+              }
+              sink->queue.push(PendingAction{action, id});
+              target_hwnd = sink->hwnd;
+            }
             if (target_hwnd != nullptr) {
+              ::PostMessageW(target_hwnd, kNativeActionMessage, 0, 0);
               ::ShowWindow(target_hwnd, SW_RESTORE);
               ::SetForegroundWindow(target_hwnd);
             }

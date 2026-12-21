@@ -164,4 +164,66 @@ void main() {
     expect(updated.status, TransferStatus.rejected);
     expect(controller.vaultFiles.length, vaultCountBefore);
   });
+
+  test('Android without PIN uses OS Keystore wrapKey for init and unlock', () async {
+    Uint8List? storedKey;
+    bool allowKeystoreSave = true;
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(nativeChannel, (MethodCall call) async {
+      switch (call.method) {
+        case 'saveProtectedSeed':
+          if (!allowKeystoreSave) return false;
+          final args = call.arguments as Map<dynamic, dynamic>;
+          final bytes = args['bytes'] as Uint8List;
+          storedKey = Uint8List.fromList(bytes);
+          return true;
+        case 'loadProtectedSeed':
+          return storedKey == null ? null : Uint8List.fromList(storedKey!);
+        default:
+          return null;
+      }
+    });
+
+    final bridge = LocalStateVaultBridgeService(seedDemoData: false);
+    final native = NativeChannelService(
+      channel: nativeChannel,
+      isWindowsOverride: false,
+      isAndroidOverride: true,
+    );
+    final controller = VaultController(bridge: bridge, nativeChannel: native);
+    addTearDown(() {
+      controller.dispose();
+      bridge.dispose();
+      native.dispose();
+    });
+    await controller.bootstrap();
+
+    // Fails explicitly if Keystore save fails (no plaintext seed fallback).
+    allowKeystoreSave = false;
+    final failed = await controller.createVault(
+      nickname: 'AndroidFail',
+      offlineMode: true,
+    );
+    expect(failed, isFalse);
+    expect(controller.isUnlocked, isFalse);
+    expect(controller.lastError, contains('PIN'));
+
+    // Succeeds when Keystore stores the 32-byte wrapKey, then locks and unlocks.
+    allowKeystoreSave = true;
+    final created = await controller.createVault(
+      nickname: 'AndroidOK',
+      offlineMode: true,
+    );
+    expect(created, isTrue);
+    expect(storedKey, isNotNull);
+    expect(storedKey!.length, 32);
+
+    await controller.lockVault();
+    expect(controller.isUnlocked, isFalse);
+
+    final unlocked = await controller.unlockVault(offlineMode: true);
+    expect(unlocked, isTrue);
+    expect(controller.isUnlocked, isTrue);
+  });
 }

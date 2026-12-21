@@ -30,17 +30,18 @@ use crate::net::envelope::{
     TransferStatusUpdatePayload, WireTransferStatus,
 };
 use crate::net::groups::{
-    add_member_and_rotate, create_group as create_group_state, open_group_gossip,
-    remove_member_and_rotate, seal_group_gossip, unwrap_group_offer_key, GroupFileOfferPayload,
-    GroupGossipEnvelope, GroupGossipPayload, GroupMember, GroupRole, GroupSeederAnnounce,
-    GroupState, GroupStore, SeederInfo,
+    add_member_and_rotate, apply_signed_group_control, create_group as create_group_state,
+    open_group_gossip, remove_member_and_rotate, seal_group_gossip, unwrap_group_offer_key,
+    GroupFileOfferPayload, GroupGossipEnvelope, GroupGossipPayload, GroupMember, GroupRole,
+    GroupSeederAnnounce, GroupState, GroupStore, SeederInfo, SignedGroupControl,
 };
 use crate::net::key_wrap::{unwrap_file_key_for_peer, wrap_file_key_for_peer};
 use crate::net::pairing::{InviteTicket, DEFAULT_INVITE_TTL_SECS};
 use crate::net::wakeup::{open_wakeup_push, WakeUpPayload};
 use crate::vault::{
-    decrypt_to_writer, encrypt_file, hash_blob, unwrap_file_key, wrap_file_key, FileCategory,
-    MetadataQuery, TransferStatus, VaultBlobReader, VaultMetadataStore, VaultRecord, FILE_ID_LEN,
+    decrypt_to_writer, encrypt_file, hash_blob, unwrap_file_key, validate_blob_path_rel,
+    wrap_file_key, FileCategory, MetadataQuery, TransferStatus, VaultBlobReader,
+    VaultMetadataStore, VaultRecord, FILE_ID_LEN,
 };
 
 /// Custom QUIC ALPN protocol identifier for authenticated P2PVault control envelopes.
@@ -48,6 +49,12 @@ pub const CTRL_ALPN: &[u8] = b"/p2pvault/ctrl/1";
 
 /// Maximum permitted frame size on the control channel (1 MiB).
 pub const MAX_CTRL_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of queued incoming 1v1 offers retained in memory.
+pub const MAX_INCOMING_OFFERS: usize = 512;
+
+/// Maximum number of encrypted gossip envelopes cached per `(group_id, epoch)`.
+pub const MAX_GOSSIP_CACHE_PER_GROUP: usize = 256;
 
 /// Blob store backing mode for `P2pNode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,8 +179,16 @@ impl NodeState {
     fn cache_gossip_envelope(&mut self, group_id: [u8; 32], epoch: u64, cbor: Vec<u8>) {
         let list = self.group_gossip_cache.entry((group_id, epoch)).or_default();
         if !list.iter().any(|existing| existing == &cbor) {
+            if list.len() >= MAX_GOSSIP_CACHE_PER_GROUP {
+                list.remove(0);
+            }
             list.push(cbor);
         }
+    }
+
+    fn prune_obsolete_epochs(&mut self, group_id: &[u8; 32], current_epoch: u64) {
+        self.group_gossip_cache
+            .retain(|(gid, ep), _| gid != group_id || *ep >= current_epoch);
     }
 }
 
@@ -250,7 +265,8 @@ impl ProtocolHandler for ControlContext {
                     envelopes_cbor,
                 })
             } else {
-                let ack_ok = handle_verified_envelope(&mut guard, remote_id, &envelope);
+                let ack_ok =
+                    handle_verified_envelope(&mut guard, &self.keys, remote_id, &envelope);
                 EnvelopePayload::ControlAck(ControlAckPayload {
                     acked_nonce: envelope.msg_nonce,
                     ok: ack_ok,
@@ -274,17 +290,26 @@ impl ProtocolHandler for ControlContext {
 
 fn handle_verified_envelope(
     state: &mut NodeState,
+    keys: &DerivedKeys,
     remote_node_id: [u8; 32],
     envelope: &SignedEnvelope,
 ) -> bool {
-    if let Some(contact) = state.contacts.get(&remote_node_id) {
-        if contact.sign_pubkey != envelope.sender_sign_pubkey {
-            return false;
-        }
+    // Strictly bind transport EndpointId to Ed25519 envelope sender key.
+    if envelope.sender_sign_pubkey != remote_node_id {
+        return false;
     }
 
     match &envelope.payload {
         EnvelopePayload::FileOffer(offer) => {
+            let Some(contact) = state.contacts.get(&remote_node_id) else {
+                return false;
+            };
+            if contact.sign_pubkey != envelope.sender_sign_pubkey {
+                return false;
+            }
+            if state.incoming_offers.len() >= MAX_INCOMING_OFFERS {
+                return false;
+            }
             if state.incoming_offers.contains_key(&offer.file_id) {
                 return false;
             }
@@ -303,6 +328,12 @@ fn handle_verified_envelope(
             true
         }
         EnvelopePayload::OfferResponse(resp) => {
+            let Some(contact) = state.contacts.get(&remote_node_id) else {
+                return false;
+            };
+            if contact.sign_pubkey != envelope.sender_sign_pubkey {
+                return false;
+            }
             if let Some(outgoing) = state.outgoing_offers.get_mut(&resp.file_id) {
                 if outgoing.peer_node_id == remote_node_id {
                     outgoing.status = if resp.accepted {
@@ -316,6 +347,12 @@ fn handle_verified_envelope(
             false
         }
         EnvelopePayload::TransferStatusUpdate(update) => {
+            let Some(contact) = state.contacts.get(&remote_node_id) else {
+                return false;
+            };
+            if contact.sign_pubkey != envelope.sender_sign_pubkey {
+                return false;
+            }
             if let Some(outgoing) = state.outgoing_offers.get_mut(&update.file_id) {
                 if outgoing.peer_node_id == remote_node_id {
                     outgoing.status = update.status;
@@ -323,6 +360,32 @@ fn handle_verified_envelope(
                 }
             }
             false
+        }
+        EnvelopePayload::GroupControl(ctrl_cbor) => {
+            let Ok(ctrl) = SignedGroupControl::from_cbor(ctrl_cbor) else {
+                return false;
+            };
+            if ctrl.admin_sign_pubkey != envelope.sender_sign_pubkey {
+                return false;
+            }
+            let gid = match &ctrl.action {
+                crate::net::groups::GroupControlAction::CreateGroup { group_id, .. }
+                | crate::net::groups::GroupControlAction::AddMember { group_id, .. }
+                | crate::net::groups::GroupControlAction::RemoveMember { group_id, .. } => {
+                    *group_id
+                }
+            };
+            let Some(mut group) = state.groups.get(&gid).cloned() else {
+                return false;
+            };
+            if apply_signed_group_control(&mut group, &ctrl, &keys.node_dh_key).is_err() {
+                return false;
+            }
+            let new_epoch = group.epoch;
+            state.prune_obsolete_epochs(&gid, new_epoch);
+            state.groups.upsert(group);
+            let _ = state.groups.save(&keys.vault_db_key);
+            true
         }
         EnvelopePayload::ControlAck(_)
         | EnvelopePayload::GroupSyncRequest(_)
@@ -391,6 +454,7 @@ fn ingest_group_gossip_cbor(
 }
 
 type GroupSenderMap = Arc<Mutex<HashMap<([u8; 32], u64), GossipSender>>>;
+type GroupTaskMap = Arc<Mutex<HashMap<([u8; 32], u64), JoinHandle<()>>>>;
 
 /// Live P2PVault networking node combining `iroh::Endpoint`, `iroh-blobs`, `iroh-gossip`,
 /// and the authenticated `CTRL_ALPN` envelope channel.
@@ -403,7 +467,7 @@ pub struct P2pNode {
     keys: Arc<DerivedKeys>,
     state: Arc<Mutex<NodeState>>,
     group_senders: GroupSenderMap,
-    gossip_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    gossip_tasks: GroupTaskMap,
     blobs_dir: PathBuf,
     network_mode: NetworkMode,
 }
@@ -485,7 +549,7 @@ impl P2pNode {
             keys,
             state,
             group_senders: Arc::new(Mutex::new(HashMap::new())),
-            gossip_tasks: Arc::new(Mutex::new(Vec::new())),
+            gossip_tasks: Arc::new(Mutex::new(HashMap::new())),
             blobs_dir,
             network_mode: config.network_mode,
         })
@@ -671,7 +735,9 @@ impl P2pNode {
         });
 
         let mut tasks = self.gossip_tasks.lock().await;
-        tasks.push(handle);
+        if let Some(prev) = tasks.insert(topic_key, handle) {
+            prev.abort();
+        }
         Ok(())
     }
 
@@ -954,7 +1020,7 @@ impl P2pNode {
             &blob_path,
             FileRootKey::from_bytes(*file_key.as_bytes()),
         )?;
-        if reader.plaintext_size() != offer.plaintext_size {
+        if reader.header().file_id != *file_id || reader.plaintext_size() != offer.plaintext_size {
             let _ = std::fs::remove_file(&blob_path);
             return Err(NetError::BlobHashMismatch);
         }
@@ -1322,7 +1388,7 @@ impl P2pNode {
             &blob_path,
             FileRootKey::from_bytes(*file_key.as_bytes()),
         )?;
-        if reader.plaintext_size() != payload.plaintext_size {
+        if reader.header().file_id != *file_id || reader.plaintext_size() != payload.plaintext_size {
             let _ = std::fs::remove_file(&blob_path);
             return Err(NetError::BlobHashMismatch);
         }
@@ -1428,8 +1494,16 @@ impl P2pNode {
         };
 
         let file_key = unwrap_file_key(&self.keys.local_wrap_key, file_id, &wrapped_key)?;
+        let safe_rel = validate_blob_path_rel(&blob_rel)?;
         let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
-        let blob_path = state_dir.join(blob_rel);
+        let blob_path = state_dir.join(safe_rel);
+        let reader = VaultBlobReader::open(
+            &blob_path,
+            FileRootKey::from_bytes(*file_key.as_bytes()),
+        )?;
+        if reader.header().file_id != *file_id {
+            return Err(NetError::BlobHashMismatch);
+        }
 
         if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -1562,63 +1636,138 @@ impl P2pNode {
         Ok(state)
     }
 
-    /// Adds a paired contact to an existing group (admin only), rotating epoch and `GroupTopicKey`.
+    /// Adds a paired contact to an existing group (admin only), rotating epoch and `GroupTopicKey`,
+    /// retiring the old gossip epoch handles, pruning obsolete cache entries, and sending the
+    /// signed `GroupControl` update best-effort to authorized online members.
     pub async fn add_member_to_group(
         &self,
         group_id: &[u8; 32],
         node_id: &[u8; 32],
     ) -> Result<GroupState, NetError> {
-        let mut guard = self.state.lock().await;
-        let contact = guard
-            .contacts
-            .get(node_id)
-            .cloned()
-            .ok_or(NetError::ContactNotFound)?;
-        let group = guard
-            .groups
-            .get(group_id)
-            .cloned()
-            .ok_or(NetError::GroupNotFound)?;
-        let mut updated = group;
-        let new_member = GroupMember {
-            node_id: contact.node_id,
-            sign_pubkey: contact.sign_pubkey,
-            dh_pubkey: contact.dh_pubkey,
-            label: contact.label,
-            role: GroupRole::Member,
+        let (old_epoch, updated, ctrl_cbor, recipients) = {
+            let mut guard = self.state.lock().await;
+            let contact = guard
+                .contacts
+                .get(node_id)
+                .cloned()
+                .ok_or(NetError::ContactNotFound)?;
+            let mut updated = guard
+                .groups
+                .get(group_id)
+                .cloned()
+                .ok_or(NetError::GroupNotFound)?;
+            let old_epoch = updated.epoch;
+            let new_member = GroupMember {
+                node_id: contact.node_id,
+                sign_pubkey: contact.sign_pubkey,
+                dh_pubkey: contact.dh_pubkey,
+                label: contact.label,
+                role: GroupRole::Member,
+            };
+            let ctrl = add_member_and_rotate(
+                &mut updated,
+                &self.keys.node_sign_key,
+                new_member,
+                now_unix_s(),
+            )?;
+            let ctrl_cbor = ctrl.to_cbor()?;
+            guard.prune_obsolete_epochs(group_id, updated.epoch);
+            guard.groups.upsert(updated.clone());
+            guard.groups.save(&self.keys.vault_db_key)?;
+            let recipients: Vec<([u8; 32], [u8; 32])> = updated
+                .members
+                .iter()
+                .filter(|m| m.node_id != self.node_id())
+                .map(|m| (m.node_id, m.sign_pubkey))
+                .collect();
+            (old_epoch, updated, ctrl_cbor, recipients)
         };
-        let _ctrl = add_member_and_rotate(
-            &mut updated,
-            &self.keys.node_sign_key,
-            new_member,
-            now_unix_s(),
-        )?;
-        guard.groups.upsert(updated.clone());
-        guard.groups.save(&self.keys.vault_db_key)?;
+
+        self.retire_group_epoch_handles(group_id, old_epoch).await;
+        self.broadcast_group_control_best_effort(&recipients, ctrl_cbor)
+            .await;
         Ok(updated)
     }
 
-    /// Removes a member from an existing group (admin only), mandatorily rotating epoch and `GroupTopicKey`.
+    /// Removes a member from an existing group (admin only), mandatorily rotating epoch and
+    /// `GroupTopicKey`, immediately retiring/aborting the old epoch gossip sender and listener
+    /// task, pruning obsolete cache entries, and notifying remaining online members best-effort.
     pub async fn remove_member_from_group(
         &self,
         group_id: &[u8; 32],
         node_id: &[u8; 32],
     ) -> Result<GroupState, NetError> {
-        let mut guard = self.state.lock().await;
-        let mut updated = guard
-            .groups
-            .get(group_id)
-            .cloned()
-            .ok_or(NetError::GroupNotFound)?;
-        let _ctrl = remove_member_and_rotate(
-            &mut updated,
-            &self.keys.node_sign_key,
-            node_id,
-            now_unix_s(),
-        )?;
-        guard.groups.upsert(updated.clone());
-        guard.groups.save(&self.keys.vault_db_key)?;
+        let (old_epoch, updated, ctrl_cbor, recipients) = {
+            let mut guard = self.state.lock().await;
+            let mut updated = guard
+                .groups
+                .get(group_id)
+                .cloned()
+                .ok_or(NetError::GroupNotFound)?;
+            let old_epoch = updated.epoch;
+            let ctrl = remove_member_and_rotate(
+                &mut updated,
+                &self.keys.node_sign_key,
+                node_id,
+                now_unix_s(),
+            )?;
+            let ctrl_cbor = ctrl.to_cbor()?;
+            guard.prune_obsolete_epochs(group_id, updated.epoch);
+            guard.groups.upsert(updated.clone());
+            guard.groups.save(&self.keys.vault_db_key)?;
+            let recipients: Vec<([u8; 32], [u8; 32])> = updated
+                .members
+                .iter()
+                .filter(|m| m.node_id != self.node_id())
+                .map(|m| (m.node_id, m.sign_pubkey))
+                .collect();
+            (old_epoch, updated, ctrl_cbor, recipients)
+        };
+
+        self.retire_group_epoch_handles(group_id, old_epoch).await;
+        self.broadcast_group_control_best_effort(&recipients, ctrl_cbor)
+            .await;
         Ok(updated)
+    }
+
+    async fn retire_group_epoch_handles(&self, group_id: &[u8; 32], max_old_epoch: u64) {
+        self.group_senders
+            .lock()
+            .await
+            .retain(|(gid, ep), _| gid != group_id || *ep > max_old_epoch);
+        let mut tasks = self.gossip_tasks.lock().await;
+        let stale_keys: Vec<([u8; 32], u64)> = tasks
+            .keys()
+            .copied()
+            .filter(|(gid, ep)| gid == group_id && *ep <= max_old_epoch)
+            .collect();
+        for key in stale_keys {
+            if let Some(handle) = tasks.remove(&key) {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn broadcast_group_control_best_effort(
+        &self,
+        recipients: &[([u8; 32], [u8; 32])],
+        ctrl_cbor: Vec<u8>,
+    ) {
+        for (peer_node_id, peer_sign_pk) in recipients {
+            if let Ok((_, addr)) = self.resolve_peer_contact(peer_node_id).await {
+                if let Ok(env) = SignedEnvelope::sign(
+                    &self.keys.node_sign_key,
+                    EnvelopePayload::GroupControl(ctrl_cbor.clone()),
+                    now_unix_s(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.send_control_envelope(addr, peer_sign_pk, &env),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     /// Returns `true` if `file_id` corresponds to a tracked incoming group offer.
@@ -1661,9 +1810,14 @@ impl P2pNode {
             (rec.blob_path_rel.clone(), rec.wrapped_file_key.clone())
         };
         let file_key = unwrap_file_key(&self.keys.local_wrap_key, file_id, &wrapped_key)?;
+        let safe_rel = validate_blob_path_rel(&blob_rel)?;
         let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
-        let blob_path = state_dir.join(blob_rel);
-        Ok(VaultBlobReader::open(&blob_path, file_key)?)
+        let blob_path = state_dir.join(safe_rel);
+        let reader = VaultBlobReader::open(&blob_path, file_key)?;
+        if reader.header().file_id != *file_id {
+            return Err(NetError::BlobHashMismatch);
+        }
+        Ok(reader)
     }
 
     /// Reads and Poly1305-authenticates up to `len` plaintext bytes from `file_id` at `offset` (O(1)).
@@ -1697,15 +1851,16 @@ impl P2pNode {
     pub async fn blob_path_for(&self, file_id: &[u8; FILE_ID_LEN]) -> Option<PathBuf> {
         let guard = self.state.lock().await;
         let rec = guard.metadata.get(file_id)?;
+        let safe_rel = validate_blob_path_rel(&rec.blob_path_rel).ok()?;
         let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
-        Some(state_dir.join(&rec.blob_path_rel))
+        Some(state_dir.join(safe_rel))
     }
 
     /// Cleanly shuts down gossip tasks, router, blob store, and endpoint.
     pub async fn shutdown(self) {
         {
             let mut tasks = self.gossip_tasks.lock().await;
-            for handle in tasks.drain(..) {
+            for (_, handle) in tasks.drain() {
                 handle.abort();
             }
         }

@@ -30,8 +30,8 @@ pub use node::{
     TransferSummary, CTRL_ALPN, MAX_CTRL_FRAME_BYTES,
 };
 pub use pairing::{
-    normalize_passphrase, InviteTicket, Spake2Role, Spake2Session, DEFAULT_INVITE_TTL_SECS,
-    INVITE_TICKET_VERSION, INVITE_URI_PREFIX, SPAKE2_EXPIRY_SECS,
+    canonical_identity_bundle, normalize_passphrase, InviteTicket, Spake2Role, Spake2Session,
+    DEFAULT_INVITE_TTL_SECS, INVITE_TICKET_VERSION, INVITE_URI_PREFIX, SPAKE2_EXPIRY_SECS,
 };
 pub use wakeup::{
     build_wakeup_push, open_wakeup_push, sender_id_hash, WakeUpKind, WakeUpPayload,

@@ -13,4 +13,4 @@ pub use metadata::{
     unwrap_file_key, wrap_file_key, FileCategory, MetadataQuery, TransferStatus,
     VaultMetadataStore, VaultRecord, WrappedKey, METADATA_MAGIC, METADATA_VERSION,
 };
-pub use opaque::validate_opaque_hex_id;
+pub use opaque::{validate_blob_path_rel, validate_opaque_hex_id};

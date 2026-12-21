@@ -71,6 +71,7 @@ bool ensure_rust_loaded() {
 
     if (validate_fn == nullptr || size_fn == nullptr || read_fn == nullptr ||
         wakeup_fn == nullptr || err_fn == nullptr) {
+        dlclose(handle);
         return false;
     }
 

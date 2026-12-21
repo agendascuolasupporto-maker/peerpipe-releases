@@ -192,10 +192,12 @@ class MainActivity : FlutterActivity() {
         val uri: Uri = intent.data ?: return
         if (uri.scheme != INVITE_SCHEME || uri.host != INVITE_HOST) return
 
-        // Security invariant: invite payload MUST be in the #fragment, never in query string.
+        // Security invariant: invite payload MUST be in the #fragment, never in query string
+        // (reject even an empty query marker such as `p2pvault://pair?#...`).
+        val beforeFragment = uri.toString().substringBefore('#')
         val rawQuery = uri.encodedQuery
         val rawFragment = uri.encodedFragment
-        if (!rawQuery.isNullOrEmpty() || rawFragment.isNullOrEmpty()) {
+        if (rawQuery != null || beforeFragment.contains('?') || rawFragment.isNullOrEmpty()) {
             intent.data = null
             return
         }

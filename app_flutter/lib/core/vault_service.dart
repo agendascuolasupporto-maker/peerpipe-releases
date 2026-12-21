@@ -26,9 +26,22 @@ abstract class VaultBridgeService {
     required bool offlineMode,
   });
 
+  Future<VaultIdentity> initVaultWithWrapKey({
+    required String stateDir,
+    required String nickname,
+    required List<int> wrapKey,
+    required bool offlineMode,
+  });
+
   Future<VaultIdentity> unlockVault({
     required String stateDir,
     String? pin,
+    required bool offlineMode,
+  });
+
+  Future<VaultIdentity> unlockVaultWithWrapKey({
+    required String stateDir,
+    required List<int> wrapKey,
     required bool offlineMode,
   });
 
@@ -174,6 +187,7 @@ class LocalStateVaultBridgeService implements VaultBridgeService {
   bool _hasVault = false;
   bool _unlocked = false;
   String? _pin;
+  Uint8List? _wrapKey;
   VaultIdentity? _identity;
   final List<ContactItem> _contacts = <ContactItem>[];
   final List<GroupItem> _groups = <GroupItem>[];
@@ -346,12 +360,48 @@ class LocalStateVaultBridgeService implements VaultBridgeService {
     final normalizedPin = (pin != null && pin.isNotEmpty) ? pin : null;
     _hasVault = true;
     _pin = normalizedPin;
+    _wrapKey?.fillRange(0, _wrapKey!.length, 0);
+    _wrapKey = null;
     _identity = VaultIdentity(
       nodeId: _randomHex(32),
       signPubkeyHex: _randomHex(32),
       dhPubkeyHex: _randomHex(32),
       nickname: cleanNick,
       hasPin: normalizedPin != null,
+      createdAt: _nowSec(),
+    );
+    _unlocked = true;
+    _populateInitialFixturesIfEnabled();
+    _emit(const NodeStatusChangedEvent(online: true, activeSeeders: 0));
+    return _identity!;
+  }
+
+  @override
+  Future<VaultIdentity> initVaultWithWrapKey({
+    required String stateDir,
+    required String nickname,
+    required List<int> wrapKey,
+    required bool offlineMode,
+  }) async {
+    final cleanNick = nickname.trim();
+    if (cleanNick.isEmpty) {
+      throw const VaultBridgeException('Inserisci un nickname valido.');
+    }
+    if (wrapKey.length != 32) {
+      throw const VaultBridgeException(
+        'La chiave di protezione del keystore deve essere di esattamente 32 byte.',
+      );
+    }
+    _hasVault = true;
+    _pin = null;
+    _wrapKey?.fillRange(0, _wrapKey!.length, 0);
+    _wrapKey = Uint8List.fromList(wrapKey);
+    _identity = VaultIdentity(
+      nodeId: _randomHex(32),
+      signPubkeyHex: _randomHex(32),
+      dhPubkeyHex: _randomHex(32),
+      nickname: cleanNick,
+      hasPin: false,
       createdAt: _nowSec(),
     );
     _unlocked = true;
@@ -371,6 +421,31 @@ class LocalStateVaultBridgeService implements VaultBridgeService {
     }
     if (_pin != null && _pin != pin) {
       throw const VaultBridgeException('PIN errato o vault protetto.');
+    }
+    _unlocked = true;
+    _emit(const NodeStatusChangedEvent(online: true, activeSeeders: 0));
+    return _identity!;
+  }
+
+  @override
+  Future<VaultIdentity> unlockVaultWithWrapKey({
+    required String stateDir,
+    required List<int> wrapKey,
+    required bool offlineMode,
+  }) async {
+    if (!_hasVault || _identity == null) {
+      throw const VaultBridgeException('Nessun vault trovato nella cartella indicata.');
+    }
+    final expected = _wrapKey;
+    if (expected == null || wrapKey.length != 32 || expected.length != 32) {
+      throw const VaultBridgeException('Chiave del keystore mancante o non valida.');
+    }
+    int diff = 0;
+    for (int i = 0; i < 32; i++) {
+      diff |= expected[i] ^ wrapKey[i];
+    }
+    if (diff != 0) {
+      throw const VaultBridgeException('Chiave del keystore non valida.');
     }
     _unlocked = true;
     _emit(const NodeStatusChangedEvent(online: true, activeSeeders: 0));
@@ -903,6 +978,8 @@ class LocalStateVaultBridgeService implements VaultBridgeService {
 
   @override
   void dispose() {
+    _wrapKey?.fillRange(0, _wrapKey!.length, 0);
+    _wrapKey = null;
     _spakeSessions.clear();
     _eventController.close();
   }
@@ -971,6 +1048,23 @@ class FrbVaultBridgeService implements VaultBridgeService {
   }
 
   @override
+  Future<VaultIdentity> initVaultWithWrapKey({
+    required String stateDir,
+    required String nickname,
+    required List<int> wrapKey,
+    required bool offlineMode,
+  }) async {
+    final dto = await rust.initVaultWithWrapKey(
+      stateDir: stateDir,
+      nickname: nickname,
+      wrapKey: wrapKey,
+      offlineMode: offlineMode,
+    );
+    await _pollEvents();
+    return _mapIdentity(dto);
+  }
+
+  @override
   Future<VaultIdentity> unlockVault({
     required String stateDir,
     String? pin,
@@ -979,6 +1073,21 @@ class FrbVaultBridgeService implements VaultBridgeService {
     final dto = await rust.unlockVault(
       stateDir: stateDir,
       pin: pin,
+      offlineMode: offlineMode,
+    );
+    await _pollEvents();
+    return _mapIdentity(dto);
+  }
+
+  @override
+  Future<VaultIdentity> unlockVaultWithWrapKey({
+    required String stateDir,
+    required List<int> wrapKey,
+    required bool offlineMode,
+  }) async {
+    final dto = await rust.unlockVaultWithWrapKey(
+      stateDir: stateDir,
+      wrapKey: wrapKey,
       offlineMode: offlineMode,
     );
     await _pollEvents();

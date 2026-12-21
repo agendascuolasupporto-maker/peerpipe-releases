@@ -345,15 +345,17 @@ impl VaultBlobReader {
         read_exact_or_truncated(file, cipher_buf.as_mut_slice())?;
 
         let nonce = derive_chunk_nonce(&self.header.base_nonce, chunk_index, is_last)?;
-        let plaintext = cipher
-            .decrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: cipher_buf.as_slice(),
-                    aad: &self.header_bytes,
-                },
-            )
-            .map_err(|_| VaultError::AuthenticationFailed { chunk_index })?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: cipher_buf.as_slice(),
+                        aad: &self.header_bytes,
+                    },
+                )
+                .map_err(|_| VaultError::AuthenticationFailed { chunk_index })?,
+        );
 
         let expected_plain_len = if is_last {
             self.layout.last_chunk_plain_len
@@ -366,7 +368,7 @@ impl VaultBlobReader {
             ));
         }
 
-        Ok(Zeroizing::new(plaintext))
+        Ok(plaintext)
     }
 }
 

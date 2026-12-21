@@ -164,3 +164,49 @@ async fn e2e_1v1_loopback_reject_offer_performs_no_download() {
     let _ = fs::remove_dir_all(dir_a);
     let _ = fs::remove_dir_all(dir_b);
 }
+
+#[tokio::test]
+async fn e2e_1v1_unpaired_sender_offer_is_rejected() {
+    let dir_a = make_temp_dir("unpaired-a");
+    let dir_b = make_temp_dir("unpaired-b");
+
+    let node_a = P2pNode::start(
+        &DeviceRootSeed::from_bytes([0xE5u8; 32]),
+        NodeConfig::offline_memory(&dir_a),
+    )
+    .await
+    .expect("start A");
+    let node_b = P2pNode::start(
+        &DeviceRootSeed::from_bytes([0xF6u8; 32]),
+        NodeConfig::offline_memory(&dir_b),
+    )
+    .await
+    .expect("start B");
+
+    // Only A pairs B; B has NOT paired A!
+    let uri_b = node_b.create_invite_ticket(Some(600), None).to_uri().expect("uri B");
+    node_a
+        .pair_with_ticket(&InviteTicket::from_uri(&uri_b).expect("parse B"), "Bob")
+        .await
+        .expect("A pairs B");
+
+    let src_path = dir_a.join("unsolicited.bin");
+    fs::write(&src_path, deterministic_data(4096)).expect("write");
+
+    let res = node_a
+        .send_file_offer(
+            &node_b.node_id(),
+            &src_path,
+            "Unsolicited.bin",
+            "application/octet-stream",
+            None,
+        )
+        .await;
+    assert!(res.is_err(), "offer from unpaired peer must be rejected");
+    assert!(node_b.list_transfers().await.is_empty());
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+}

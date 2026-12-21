@@ -3,7 +3,7 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,7 @@ pub enum EnvelopePayload {
     ControlAck(ControlAckPayload),
     GroupSyncRequest(GroupSyncRequestPayload),
     GroupSyncResponse(GroupSyncResponsePayload),
+    GroupControl(Vec<u8>),
 }
 
 #[derive(Serialize)]
@@ -287,7 +288,7 @@ impl SignedEnvelope {
         )?;
 
         verifying_key
-            .verify(&signing_input, &signature)
+            .verify_strict(&signing_input, &signature)
             .map_err(|_| NetError::InvalidSignature)
     }
 

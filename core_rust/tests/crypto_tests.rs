@@ -172,10 +172,18 @@ fn argon2id_protected_seed_roundtrip_and_failure_cases() {
     ));
 
     // Tampered KDF version fails.
-    let mut bad_ver = decoded;
+    let mut bad_ver = decoded.clone();
     bad_ver.version = 2;
     assert!(matches!(
         bad_ver.unprotect(passphrase),
         Err(CryptoError::UnsupportedVersion(2))
+    ));
+
+    // Excessive Argon2id memory cost MUST be rejected before allocation.
+    let mut bad_mem = decoded;
+    bad_mem.m_cost_kib = 1024 * 1024; // 1 GiB > 512 MiB cap
+    assert!(matches!(
+        bad_mem.unprotect(passphrase),
+        Err(CryptoError::InvalidArgon2Params)
     ));
 }
