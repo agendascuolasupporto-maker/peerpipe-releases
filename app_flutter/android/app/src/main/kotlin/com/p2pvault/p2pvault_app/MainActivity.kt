@@ -1,5 +1,263 @@
 package com.p2pvault.p2pvault_app
 
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity()
+/**
+ * Host activity exposing `com.p2pvault/native` to Flutter.
+ *
+ * Security invariants:
+ * - Never logs keys, seeds, invite links, URI fragments, QR payloads, or plaintext filenames.
+ * - Opens vault files exclusively via `VaultContentProvider` (`MODE_READ_ONLY`,
+ *   `FLAG_GRANT_READ_URI_PERMISSION`, zero plaintext written to disk).
+ * - Accepts `p2pvault://pair` deep links only when the Base64URL payload is placed
+ *   in the URI `#fragment` (never in a query string).
+ */
+class MainActivity : FlutterActivity() {
+
+    private var nativeChannel: MethodChannel? = null
+    private var pendingInviteUri: String? = null
+    private var pendingQrResult: MethodChannel.Result? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestNotificationPermissionIfNeeded()
+        captureInviteDeepLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureInviteDeepLink(intent)
+        flushPendingInviteLink()
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        LocalNotificationHelper.ensureChannel(applicationContext)
+
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
+        channel.setMethodCallHandler(::handleMethodCall)
+        nativeChannel = channel
+
+        flushPendingInviteLink()
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        nativeChannel?.setMethodCallHandler(null)
+        nativeChannel = null
+        pendingQrResult?.success(null)
+        pendingQrResult = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            METHOD_OPEN_VAULT_FILE -> handleOpenVaultFile(call, result)
+            METHOD_SAVE_SEED -> handleSaveSeed(call, result)
+            METHOD_LOAD_SEED -> handleLoadSeed(result)
+            METHOD_SHOW_NOTIFICATION -> handleShowNotification(call, result)
+            METHOD_CHECK_WINFSP -> result.success(false)
+            METHOD_SCAN_QR_CODE, METHOD_SCAN_QR_CODE_NATIVE -> handleScanQrCode(result)
+            METHOD_UPDATE_TRAY_STATUS -> result.success(null)
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun handleOpenVaultFile(call: MethodCall, result: MethodChannel.Result) {
+        val fileIdHex = call.argument<String>("fileIdHex")
+        if (fileIdHex.isNullOrBlank() || !VaultContentProvider.isValidOpaqueId(fileIdHex)) {
+            result.success(openFailure("ID file opaco non valido."))
+            return
+        }
+        if (!RustVaultBridge.validateOpaqueId(fileIdHex)) {
+            result.success(openFailure("File vault non valido o libreria nativa non disponibile."))
+            return
+        }
+
+        val mimeType = call.argument<String>("mimeType")
+        val displayName = call.argument<String>("displayName")
+        val metadata = VaultContentProvider.registerBlobMetadata(fileIdHex, mimeType, displayName)
+        val uri = VaultContentProvider.buildContentUri(applicationContext, fileIdHex)
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, metadata.mimeType)
+            clipData = ClipData.newRawUri(metadata.displayName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        try {
+            startActivity(viewIntent)
+            result.success(
+                mapOf(
+                    "opened" to true,
+                    "usedWinFspFallback" to false,
+                ),
+            )
+        } catch (_: ActivityNotFoundException) {
+            result.success(openFailure("Nessuna app di sistema disponibile per aprire questo tipo di file."))
+        } catch (_: SecurityException) {
+            result.success(openFailure("Permesso negato durante l'apertura sicura del file."))
+        }
+    }
+
+    private fun handleSaveSeed(call: MethodCall, result: MethodChannel.Result) {
+        val rawBytes = call.argument<ByteArray>("bytes")
+        if (rawBytes == null) {
+            result.success(false)
+            return
+        }
+        val copy = rawBytes.copyOf()
+        val saved = try {
+            KeystoreSeedManager.saveSeed(applicationContext, copy)
+        } finally {
+            copy.fill(0)
+        }
+        result.success(saved)
+    }
+
+    private fun handleLoadSeed(result: MethodChannel.Result) {
+        val loaded = KeystoreSeedManager.loadSeed(applicationContext)
+        result.success(loaded)
+    }
+
+    private fun handleShowNotification(call: MethodCall, result: MethodChannel.Result) {
+        val title = call.argument<String>("title")
+        val body = call.argument<String>("body")
+        LocalNotificationHelper.showPrivacyNotification(applicationContext, title, body)
+        result.success(null)
+    }
+
+    private fun handleScanQrCode(result: MethodChannel.Result) {
+        pendingQrResult?.success(null)
+        pendingQrResult = null
+
+        val scanIntent = Intent(ACTION_ZXING_SCAN).apply {
+            putExtra("SCAN_MODE", "QR_CODE_MODE")
+        }
+
+        val resolved = try {
+            scanIntent.resolveActivity(packageManager) != null
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!resolved) {
+            result.success(null)
+            return
+        }
+
+        pendingQrResult = result
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(scanIntent, REQUEST_CODE_QR_SCAN)
+        } catch (_: ActivityNotFoundException) {
+            pendingQrResult = null
+            result.success(null)
+        } catch (_: SecurityException) {
+            pendingQrResult = null
+            result.success(null)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_CODE_QR_SCAN) {
+            val callback = pendingQrResult
+            pendingQrResult = null
+            if (resultCode == Activity.RESULT_OK) {
+                val scanned = data?.getStringExtra("SCAN_RESULT")
+                callback?.success(scanned)
+            } else {
+                callback?.success(null)
+            }
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun captureInviteDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri: Uri = intent.data ?: return
+        if (uri.scheme != INVITE_SCHEME || uri.host != INVITE_HOST) return
+
+        // Security invariant: invite payload MUST be in the #fragment, never in query string.
+        val rawQuery = uri.encodedQuery
+        val rawFragment = uri.encodedFragment
+        if (!rawQuery.isNullOrEmpty() || rawFragment.isNullOrEmpty()) {
+            intent.data = null
+            return
+        }
+
+        pendingInviteUri = uri.toString()
+        intent.data = null
+    }
+
+    private fun flushPendingInviteLink() {
+        val channel = nativeChannel ?: return
+        val inviteUri = pendingInviteUri ?: return
+        pendingInviteUri = null
+
+        val payloadBytes = inviteUri.toByteArray(Charsets.UTF_8)
+        runOnUiThread {
+            channel.invokeMethod(
+                "onNativeAction",
+                mapOf(
+                    "action" to ACTION_INVITE_LINK,
+                    "payload" to payloadBytes,
+                ),
+            )
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQUEST_CODE_POST_NOTIFICATIONS,
+                )
+            }
+        }
+    }
+
+    private fun openFailure(message: String): Map<String, Any> = mapOf(
+        "opened" to false,
+        "usedWinFspFallback" to false,
+        "errorMessage" to message,
+    )
+
+    companion object {
+        private const val CHANNEL_NAME = "com.p2pvault/native"
+
+        private const val METHOD_OPEN_VAULT_FILE = "openVaultFileWithSystemApp"
+        private const val METHOD_SAVE_SEED = "saveProtectedSeed"
+        private const val METHOD_LOAD_SEED = "loadProtectedSeed"
+        private const val METHOD_SHOW_NOTIFICATION = "showNativeNotification"
+        private const val METHOD_CHECK_WINFSP = "checkWinFspAvailable"
+        private const val METHOD_SCAN_QR_CODE = "scanQrCode"
+        private const val METHOD_SCAN_QR_CODE_NATIVE = "scanQrCodeNative"
+        private const val METHOD_UPDATE_TRAY_STATUS = "updateTrayStatus"
+
+        private const val ACTION_ZXING_SCAN = "com.google.zxing.client.android.SCAN"
+        private const val ACTION_INVITE_LINK = "invite_link"
+        private const val INVITE_SCHEME = "p2pvault"
+        private const val INVITE_HOST = "pair"
+
+        private const val REQUEST_CODE_QR_SCAN = 4001
+        private const val REQUEST_CODE_POST_NOTIFICATIONS = 4002
+    }
+}

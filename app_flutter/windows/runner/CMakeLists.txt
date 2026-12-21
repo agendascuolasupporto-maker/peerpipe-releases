@@ -9,6 +9,8 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
+  "p2pvault_bridge.cpp"
+  "system_tray.cpp"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -33,8 +35,31 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE
+  "dwmapi.lib"
+  "crypt32.lib"
+  "advapi32.lib"
+  "shell32.lib"
+  "ole32.lib"
+  "runtimeobject.lib"
+)
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+
+# Bundle core_rust.dll next to the Windows executable when built.
+set(P2PVAULT_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+set(P2PVAULT_CORE_DLL_RELEASE "${P2PVAULT_WORKSPACE_ROOT}/target/release/core_rust.dll")
+set(P2PVAULT_CORE_DLL_DEBUG "${P2PVAULT_WORKSPACE_ROOT}/target/debug/core_rust.dll")
+
+add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+  COMMAND "${CMAKE_COMMAND}"
+    -DCONFIG="$<CONFIG>"
+    -DRELEASE_DLL="${P2PVAULT_CORE_DLL_RELEASE}"
+    -DDEBUG_DLL="${P2PVAULT_CORE_DLL_DEBUG}"
+    -DDEST_DIR="$<TARGET_FILE_DIR:${BINARY_NAME}>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_core_rust.cmake"
+  COMMENT "Copying core_rust.dll to runner output directory"
+  VERBATIM
+)
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

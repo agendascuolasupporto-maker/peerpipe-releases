@@ -3,6 +3,8 @@ pub mod api;
 pub mod crypto;
 pub mod error;
 pub mod ffi;
+#[cfg(windows)]
+pub mod fs_windows;
 pub mod net;
 pub mod vault;
 

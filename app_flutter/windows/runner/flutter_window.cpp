@@ -25,6 +25,26 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  system_tray_ = std::make_unique<SystemTray>();
+  SystemTray::Callbacks tray_callbacks;
+  tray_callbacks.on_show_window = [this]() { ShowFromTray(); };
+  tray_callbacks.on_quit_app = [this]() { RequestFinalQuit(); };
+  tray_callbacks.on_transfer_action = [this](const std::string& action,
+                                             const std::string& file_id_hex) {
+    ShowFromTray();
+    if (bridge_) {
+      bridge_->EmitNativeAction(action, file_id_hex);
+    }
+  };
+  if (!system_tray_->Initialize(GetHandle(), std::move(tray_callbacks))) {
+    system_tray_.reset();
+  }
+
+  bridge_ = std::make_unique<P2pVaultBridge>(
+      GetHandle(), flutter_controller_->engine()->messenger(),
+      system_tray_.get());
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -39,7 +59,44 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::ShowFromTray() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  } else {
+    ::ShowWindow(hwnd, SW_SHOW);
+  }
+  ::SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::RequestFinalQuit() {
+  force_quit_ = true;
+  if (bridge_) {
+    bridge_->CleanupTempFiles();
+  }
+  HWND hwnd = GetHandle();
+  if (hwnd != nullptr) {
+    ::DestroyWindow(hwnd);
+  } else {
+    ::PostQuitMessage(0);
+  }
+}
+
 void FlutterWindow::OnDestroy() {
+  if (bridge_) {
+    bridge_->CleanupTempFiles();
+    bridge_->Shutdown();
+    bridge_.reset();
+  }
+
+  if (system_tray_) {
+    system_tray_->Shutdown();
+    system_tray_.reset();
+  }
+
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +108,23 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Intercept window close (X) to keep the Iroh node running in the tray.
+  if (message == WM_CLOSE && !force_quit_ && system_tray_ &&
+      system_tray_->is_active()) {
+    ::ShowWindow(hwnd, SW_HIDE);
+    return 0;
+  }
+
+  if (system_tray_ &&
+      system_tray_->HandleWindowMessage(hwnd, message, wparam, lparam)) {
+    return 0;
+  }
+
+  if (message == P2pVaultBridge::kNativeActionMessage && bridge_) {
+    bridge_->DrainPendingActions();
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -63,7 +137,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

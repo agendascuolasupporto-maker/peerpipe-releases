@@ -87,6 +87,17 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     COMPONENT Runtime)
 endif()
 
+# Install core_rust.dll into the Windows bundle root next to the executable.
+set(P2PVAULT_CORE_DLL_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/core_rust.dll")
+set(P2PVAULT_CORE_DLL_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug/core_rust.dll")
+install(CODE "
+  set(CONFIG \"\${CMAKE_INSTALL_CONFIG_NAME}\")
+  set(RELEASE_DLL \"${P2PVAULT_CORE_DLL_RELEASE}\")
+  set(DEBUG_DLL \"${P2PVAULT_CORE_DLL_DEBUG}\")
+  set(DEST_DIR \"${INSTALL_BUNDLE_LIB_DIR}\")
+  include(\"${CMAKE_CURRENT_SOURCE_DIR}/runner/copy_core_rust.cmake\")
+" COMPONENT Runtime)
+
 # Copy the native assets provided by the hook/build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

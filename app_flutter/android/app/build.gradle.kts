@@ -4,10 +4,19 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val requestedAbis: List<String> = (project.findProperty("targetAbis") as? String)
+    ?.split(",")
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+
+val buildRustEnabled: Boolean =
+    (project.findProperty("buildRust") as? String)?.equals("true", ignoreCase = true) == true
+
 android {
     namespace = "com.p2pvault.p2pvault_app"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    ndkVersion = "28.2.13676358"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -15,24 +24,41 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.p2pvault.p2pvault_app"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        // StorageManager.openProxyFileDescriptor requires Android 8.0 (API 26)+.
+        minSdk = maxOf(26, flutter.minSdkVersion)
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        ndk {
+            abiFilters.clear()
+            abiFilters.addAll(requestedAbis)
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDirs("src/main/jniLibs")
+        }
     }
 
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -46,4 +72,30 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
+    group = "build"
+    description = "Compiles core_rust Android shared libraries via cargo-ndk into src/main/jniLibs"
+    workingDir = project.projectDir
+    val args = mutableListOf(
+        "cargo",
+        "ndk",
+        "-t", "arm64-v8a",
+        "-t", "armeabi-v7a",
+        "-t", "x86_64",
+        "-o", "src/main/jniLibs",
+        "build",
+        "--manifest-path", "../../../core_rust/Cargo.toml",
+    )
+    if (project.findProperty("rustRelease")?.toString()?.equals("true", ignoreCase = true) == true) {
+        args.add("--release")
+    }
+    commandLine(args)
+}
+
+if (buildRustEnabled) {
+    tasks.matching { it.name == "preBuild" }.configureEach {
+        dependsOn(buildRustAndroid)
+    }
 }
