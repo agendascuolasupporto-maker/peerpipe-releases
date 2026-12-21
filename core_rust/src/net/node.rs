@@ -869,9 +869,10 @@ impl P2pNode {
                     blob_size,
                     plaintext_size,
                     vaultblob_blake3,
-                    status: WireTransferStatus::Seeding,
+                    status: WireTransferStatus::Standby,
                 },
             );
+            self.state_dirty.store(true, Ordering::Release);
         }
 
         if let Some(sender) = self
@@ -1306,6 +1307,7 @@ impl P2pNode {
                 status: WireTransferStatus::Standby,
             },
         );
+        self.state_dirty.store(true, Ordering::Release);
         Ok(file_id)
     }
 

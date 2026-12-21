@@ -65,6 +65,7 @@ class VaultController extends ChangeNotifier {
   List<GroupItem> _groups = const <GroupItem>[];
   List<TransferItem> _transfers = const <TransferItem>[];
   List<VaultFileItem> _vaultFiles = const <VaultFileItem>[];
+  final Set<String> _notifiedOfferIds = <String>{};
 
   // Vault explorer filters
   String _searchQuery = '';
@@ -237,6 +238,7 @@ class VaultController extends ChangeNotifier {
       _groups = const <GroupItem>[];
       _transfers = const <TransferItem>[];
       _vaultFiles = const <VaultFileItem>[];
+      _notifiedOfferIds.clear();
       _selectedTabIndex = 0;
       await _syncTray();
       return true;
@@ -522,7 +524,9 @@ class VaultController extends ChangeNotifier {
           list.insert(0, transfer);
         }
         _transfers = list;
-        if (transfer.isIncomingStandby && !wasAlreadyIncomingStandby) {
+        if (transfer.isIncomingStandby &&
+            !wasAlreadyIncomingStandby &&
+            _notifiedOfferIds.add(transfer.fileIdHex)) {
           _nativeChannel.showNativeNotification(
             title: 'Nuova offerta in attesa',
             body: 'File cifrato ricevuto: tocca per accettare o rifiutare.',
@@ -560,6 +564,13 @@ class VaultController extends ChangeNotifier {
   }
 
   void _handleNativeAction(NativeActionEvent event) {
+    if (event.action == 'open_transfers') {
+      setSelectedTab(1);
+      if (_isUnlocked) {
+        refreshAll();
+      }
+      return;
+    }
     final fileId = event.fileIdHex;
     if (fileId == null || fileId.isEmpty) return;
     if (event.action == 'accept_transfer') {

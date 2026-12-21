@@ -30,19 +30,20 @@ class MainActivity : FlutterActivity() {
 
     private var nativeChannel: MethodChannel? = null
     private var pendingInviteUri: String? = null
+    private var pendingOpenTransfers: Boolean = false
     private var pendingQrResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
-        captureInviteDeepLink(intent)
+        captureIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureInviteDeepLink(intent)
-        flushPendingInviteLink()
+        captureIncomingIntent(intent)
+        flushPendingNativeEvents()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -53,7 +54,7 @@ class MainActivity : FlutterActivity() {
         channel.setMethodCallHandler(::handleMethodCall)
         nativeChannel = channel
 
-        flushPendingInviteLink()
+        flushPendingNativeEvents()
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -216,6 +217,26 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    private fun captureIncomingIntent(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_TRANSFERS) {
+            pendingOpenTransfers = true
+            return
+        }
+        captureInviteDeepLink(intent)
+    }
+
+    private fun flushPendingNativeEvents() {
+        val channel = nativeChannel ?: return
+        if (pendingOpenTransfers) {
+            pendingOpenTransfers = false
+            channel.invokeMethod(
+                "onNativeAction",
+                mapOf("action" to ACTION_OPEN_TRANSFERS_DART),
+            )
+        }
+        flushPendingInviteLink()
+    }
+
     private fun captureInviteDeepLink(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri: Uri = intent.data ?: return
@@ -286,6 +307,8 @@ class MainActivity : FlutterActivity() {
 
         private const val ACTION_ZXING_SCAN = "com.google.zxing.client.android.SCAN"
         private const val ACTION_INVITE_LINK = "invite_link"
+        const val ACTION_OPEN_TRANSFERS = "com.p2pvault.ACTION_OPEN_TRANSFERS"
+        private const val ACTION_OPEN_TRANSFERS_DART = "open_transfers"
         private const val INVITE_SCHEME = "p2pvault"
         private const val INVITE_HOST = "pair"
 

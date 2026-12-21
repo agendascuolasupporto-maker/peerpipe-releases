@@ -874,7 +874,10 @@ pub fn send_file_1v1(
             .runtime
             .block_on(s.node.get_vault_record(&file_id))
             .ok_or_else(|| "vault record missing after send".to_string())?;
-        let dto = record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
+        let mut dto =
+            record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
+        dto.status = TransferStatusDto::Standby;
+        dto.progress_percent = 0;
         push_event(BridgeEventDto::TransferUpdated(dto.clone()));
         Ok(dto)
     })
@@ -906,7 +909,10 @@ pub fn send_file_to_group(
             .runtime
             .block_on(s.node.get_vault_record(&file_id))
             .ok_or_else(|| "vault record missing after group send".to_string())?;
-        let dto = record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
+        let mut dto =
+            record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
+        dto.status = TransferStatusDto::Standby;
+        dto.progress_percent = 0;
         push_event(BridgeEventDto::TransferUpdated(dto.clone()));
         Ok(dto)
     })
