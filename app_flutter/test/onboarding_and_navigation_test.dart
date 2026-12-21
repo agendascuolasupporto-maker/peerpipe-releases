@@ -172,6 +172,8 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(nativeChannel, (MethodCall call) async {
       switch (call.method) {
+        case 'getAppDataDir':
+          return '/data/user/0/com.p2pvault.p2pvault_app/files/p2pvault_data';
         case 'saveProtectedSeed':
           if (!allowKeystoreSave) return false;
           final args = call.arguments as Map<dynamic, dynamic>;
@@ -198,6 +200,10 @@ void main() {
       native.dispose();
     });
     await controller.bootstrap();
+    expect(
+      controller.stateDir,
+      '/data/user/0/com.p2pvault.p2pvault_app/files/p2pvault_data',
+    );
 
     // Fails explicitly if Keystore save fails (no plaintext seed fallback).
     allowKeystoreSave = false;

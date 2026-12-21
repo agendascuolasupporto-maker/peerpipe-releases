@@ -224,6 +224,22 @@ class NativeChannelService {
     }
   }
 
+  /// Returns a writable app-private directory for vault state storage.
+  /// Android: `context.filesDir/p2pvault_data`. Windows: `%LOCALAPPDATA%\P2PVault\vault`.
+  Future<String?> getAppDataDir() async {
+    try {
+      final path = await _channel.invokeMethod<String>('getAppDataDir');
+      if (path != null && path.trim().isNotEmpty) {
+        return path.trim();
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Requests an Android camera QR scan through the native channel when supported.
   /// Returns `null` on desktop platforms or if the user cancels.
   Future<String?> scanQrCodeNative() async {

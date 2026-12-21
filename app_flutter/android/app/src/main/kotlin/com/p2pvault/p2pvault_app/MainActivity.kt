@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import java.io.File
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -71,6 +72,14 @@ class MainActivity : FlutterActivity() {
             METHOD_CHECK_WINFSP -> result.success(false)
             METHOD_SCAN_QR_CODE, METHOD_SCAN_QR_CODE_NATIVE -> handleScanQrCode(result)
             METHOD_UPDATE_TRAY_STATUS -> result.success(null)
+            METHOD_GET_APP_DATA_DIR -> {
+                val dir = File(filesDir, "p2pvault_data")
+                if (!dir.exists() && !dir.mkdirs()) {
+                    result.error("IO_ERROR", "Impossibile creare la cartella dati dell'app.", null)
+                } else {
+                    result.success(dir.absolutePath)
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -253,6 +262,7 @@ class MainActivity : FlutterActivity() {
         private const val METHOD_SCAN_QR_CODE = "scanQrCode"
         private const val METHOD_SCAN_QR_CODE_NATIVE = "scanQrCodeNative"
         private const val METHOD_UPDATE_TRAY_STATUS = "updateTrayStatus"
+        private const val METHOD_GET_APP_DATA_DIR = "getAppDataDir"
 
         private const val ACTION_ZXING_SCAN = "com.google.zxing.client.android.SCAN"
         private const val ACTION_INVITE_LINK = "invite_link"

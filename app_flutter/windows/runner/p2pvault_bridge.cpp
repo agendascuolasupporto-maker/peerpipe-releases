@@ -586,6 +586,17 @@ void P2pVaultBridge::HandleMethodCall(
     HandleUpdateTrayStatus(args, std::move(result));
   } else if (method == "scanQrCode" || method == "scanQrCodeNative") {
     result->Success(flutter::EncodableValue());
+  } else if (method == "getAppDataDir") {
+    std::wstring base_dir;
+    GetSeedStoragePath(base_dir);
+    if (base_dir.empty()) {
+      result->Error("IO_ERROR", "Impossibile determinare LOCALAPPDATA.");
+      return;
+    }
+    const std::wstring vault_dir = base_dir + L"\\vault";
+    ::CreateDirectoryW(base_dir.c_str(), nullptr);
+    ::CreateDirectoryW(vault_dir.c_str(), nullptr);
+    result->Success(flutter::EncodableValue(WideToUtf8(vault_dir)));
   } else {
     result->NotImplemented();
   }

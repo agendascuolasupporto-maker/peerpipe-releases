@@ -13,15 +13,39 @@ class VaultController extends ChangeNotifier {
   VaultController({
     required this._bridge,
     required this._nativeChannel,
-    this.stateDir = './p2pvault_data',
-  }) {
+    String? stateDir,
+  }) : _stateDir = stateDir ?? './p2pvault_data',
+       _hasExplicitStateDir = stateDir != null {
     _eventSub = _bridge.events.listen(_handleBridgeEvent);
     _nativeActionSub = _nativeChannel.onNativeAction.listen(_handleNativeAction);
   }
 
   final VaultBridgeService _bridge;
   final NativeChannelService _nativeChannel;
-  final String stateDir;
+  String _stateDir;
+  final bool _hasExplicitStateDir;
+  bool _stateDirResolved = false;
+
+  String get stateDir => _stateDir;
+
+  Future<String> _ensureStateDir() async {
+    if (_hasExplicitStateDir || _stateDirResolved) {
+      return _stateDir;
+    }
+    final resolved = await _nativeChannel.getAppDataDir();
+    if (resolved != null && resolved.isNotEmpty) {
+      _stateDir = resolved;
+      _stateDirResolved = true;
+      return _stateDir;
+    }
+    if (_nativeChannel.isAndroid) {
+      throw const VaultBridgeException(
+        'Impossibile ottenere una cartella dati scrivibile su Android.',
+      );
+    }
+    _stateDirResolved = true;
+    return _stateDir;
+  }
 
   StreamSubscription<BridgeEvent>? _eventSub;
   StreamSubscription<NativeActionEvent>? _nativeActionSub;
@@ -92,7 +116,8 @@ class VaultController extends ChangeNotifier {
     _initializing = true;
     notifyListeners();
     try {
-      _vaultExists = await _bridge.vaultExists(stateDir);
+      final dir = await _ensureStateDir();
+      _vaultExists = await _bridge.vaultExists(dir);
     } catch (e) {
       _lastError = e.toString();
     } finally {
@@ -107,6 +132,7 @@ class VaultController extends ChangeNotifier {
     required bool offlineMode,
   }) async {
     return _runBusy(() async {
+      final dir = await _ensureStateDir();
       _offlineMode = offlineMode;
       final normalizedPin = (pin != null && pin.isNotEmpty) ? pin : null;
       final VaultIdentity id;
@@ -114,7 +140,7 @@ class VaultController extends ChangeNotifier {
       if (normalizedPin != null || _nativeChannel.isWindows) {
         // Argon2id (PIN) on all platforms, or Windows DPAPI when PIN is omitted.
         id = await _bridge.initVault(
-          stateDir: stateDir,
+          stateDir: dir,
           nickname: nickname,
           pin: normalizedPin,
           offlineMode: offlineMode,
@@ -134,7 +160,7 @@ class VaultController extends ChangeNotifier {
             );
           }
           id = await _bridge.initVaultWithWrapKey(
-            stateDir: stateDir,
+            stateDir: dir,
             nickname: nickname,
             wrapKey: wrapKey,
             offlineMode: offlineMode,
@@ -159,13 +185,14 @@ class VaultController extends ChangeNotifier {
     required bool offlineMode,
   }) async {
     return _runBusy(() async {
+      final dir = await _ensureStateDir();
       _offlineMode = offlineMode;
       final normalizedPin = (pin != null && pin.isNotEmpty) ? pin : null;
       final VaultIdentity id;
 
       if (normalizedPin != null || _nativeChannel.isWindows) {
         id = await _bridge.unlockVault(
-          stateDir: stateDir,
+          stateDir: dir,
           pin: normalizedPin,
           offlineMode: offlineMode,
         );
@@ -181,7 +208,7 @@ class VaultController extends ChangeNotifier {
         try {
           rawKey.fillRange(0, rawKey.length, 0);
           id = await _bridge.unlockVaultWithWrapKey(
-            stateDir: stateDir,
+            stateDir: dir,
             wrapKey: wrapKey,
             offlineMode: offlineMode,
           );
