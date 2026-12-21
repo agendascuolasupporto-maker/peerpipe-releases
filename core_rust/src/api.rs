@@ -598,6 +598,7 @@ pub fn generate_invite_link(
     };
 
     with_runtime(|s| {
+        s.runtime.block_on(s.node.ensure_online());
         let ticket = s.node.create_invite_ticket(Some(expires_in_secs), group_id);
         let uri = ticket
             .to_uri()

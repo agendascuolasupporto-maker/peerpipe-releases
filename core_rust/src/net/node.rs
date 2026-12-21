@@ -508,6 +508,12 @@ impl P2pNode {
             .await
             .map_err(|e| NetError::Transport(e.to_string()))?;
 
+        // Wait briefly for relay registration + external address discovery in DefaultRelay mode
+        // so QR/invite links and first outbound connections include live relay information.
+        if config.network_mode == NetworkMode::DefaultRelay {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.online()).await;
+        }
+
         let store = match config.blob_store_mode {
             BlobStoreMode::Memory => StoreHolder::Mem(MemStore::new()),
             BlobStoreMode::Persistent => {
@@ -562,6 +568,17 @@ impl P2pNode {
             blobs_dir,
             network_mode: config.network_mode,
         })
+    }
+
+    /// Waits briefly for the Iroh endpoint to register with its home relay in `DefaultRelay` mode.
+    pub async fn ensure_online(&self) {
+        if self.network_mode == NetworkMode::DefaultRelay {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                self.endpoint.online(),
+            )
+            .await;
+        }
     }
 
     /// Returns `true` and clears the dirty flag if background network tasks
@@ -1193,7 +1210,9 @@ impl P2pNode {
         if let Some(c) = contact {
             let addr =
                 build_endpoint_addr(c.node_id, &c.direct_addrs, c.relay_url.as_deref())?;
-            self.memory_lookup.add_endpoint_info(addr.clone());
+            if !c.direct_addrs.is_empty() || c.relay_url.is_some() {
+                self.memory_lookup.add_endpoint_info(addr.clone());
+            }
             return Ok((Some(c), addr));
         }
 
@@ -1899,11 +1918,55 @@ impl P2pNode {
         expected_peer_sign_pubkey: &[u8; 32],
         envelope: &SignedEnvelope,
     ) -> Result<SignedEnvelope, NetError> {
-        let conn = self
-            .endpoint
-            .connect(peer_addr, CTRL_ALPN)
+        self.ensure_online().await;
+
+        let peer_id = peer_addr.id;
+        let has_hints = peer_addr.ip_addrs().next().is_some()
+            || peer_addr.relay_urls().next().is_some();
+
+        let conn = if self.network_mode == NetworkMode::DefaultRelay && has_hints {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.endpoint.connect(peer_addr, CTRL_ALPN),
+            )
             .await
-            .map_err(|e| NetError::Transport(e.to_string()))?;
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(_)) | Err(_) => {
+                    // Fall back to pure EndpointId discovery (Iroh N0 relay/DNS lookup)
+                    // in case stored LAN IPs went stale or relay_url was missing.
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        self.endpoint.connect(EndpointAddr::new(peer_id), CTRL_ALPN),
+                    )
+                    .await
+                    {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => return Err(NetError::Transport(e.to_string())),
+                        Err(_) => {
+                            return Err(NetError::Transport(
+                                "Destinatario irraggiungibile (timeout). Verifica che l'altro dispositivo abbia P2PVault aperto e connesso alla rete.".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.endpoint.connect(peer_addr, CTRL_ALPN),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return Err(NetError::Transport(e.to_string())),
+                Err(_) => {
+                    return Err(NetError::Transport(
+                        "Destinatario irraggiungibile (timeout). Verifica che l'altro dispositivo abbia P2PVault aperto e connesso alla rete.".to_string(),
+                    ));
+                }
+            }
+        };
         let (mut send, mut recv) = conn
             .open_bi()
             .await
