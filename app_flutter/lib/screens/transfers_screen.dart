@@ -171,8 +171,13 @@ class _TransfersScreenState extends State<TransfersScreen> {
   Widget build(BuildContext context) {
     final c = widget.controller;
     final transfers = c.transfers;
-    final standby = transfers.where((t) => t.status == TransferStatus.standby).toList();
-    final others = transfers.where((t) => t.status != TransferStatus.standby).toList();
+    final incomingStandby =
+        transfers.where((t) => t.isIncomingStandby).toList();
+    final outgoingStandby = transfers
+        .where((t) => !t.isIncoming && t.status == TransferStatus.standby)
+        .toList();
+    final others =
+        transfers.where((t) => t.status != TransferStatus.standby).toList();
 
     return Column(
       children: <Widget>[
@@ -192,7 +197,7 @@ class _TransfersScreenState extends State<TransfersScreen> {
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     Text(
-                      '${standby.length} in attesa • ${c.activeSeeders} seeder attivi',
+                      '${incomingStandby.length} in arrivo • ${c.activeSeeders} seeder attivi',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: Theme.of(context).colorScheme.onSurfaceVariant,
                           ),
@@ -248,13 +253,27 @@ class _TransfersScreenState extends State<TransfersScreen> {
               : ListView(
                   padding: const EdgeInsets.all(16),
                   children: <Widget>[
-                    if (standby.isNotEmpty) ...<Widget>[
+                    if (incomingStandby.isNotEmpty) ...<Widget>[
                       _SectionHeader(
-                        label: 'In attesa di conferma (${standby.length})',
+                        label: 'In arrivo — da confermare (${incomingStandby.length})',
                         color: const Color(0xFFD97706),
                       ),
                       const SizedBox(height: 8),
-                      ...standby.map(
+                      ...incomingStandby.map(
+                        (TransferItem t) => Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: _TransferCard(item: t, controller: c),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (outgoingStandby.isNotEmpty) ...<Widget>[
+                      _SectionHeader(
+                        label: 'Inviati — in attesa del destinatario (${outgoingStandby.length})',
+                        color: const Color(0xFF0891B2),
+                      ),
+                      const SizedBox(height: 8),
+                      ...outgoingStandby.map(
                         (TransferItem t) => Padding(
                           padding: const EdgeInsets.only(bottom: 10),
                           child: _TransferCard(item: t, controller: c),
@@ -355,7 +374,8 @@ class _TransferCard extends StatelessWidget {
                         <String>[
                           formatBytes(item.plaintextSize),
                           if (groupName != null) 'Gruppo: $groupName',
-                          if (senderName != null) 'Da: $senderName',
+                          if (senderName != null)
+                            item.isIncoming ? 'Da: $senderName' : 'A: $senderName',
                         ].join(' • '),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,

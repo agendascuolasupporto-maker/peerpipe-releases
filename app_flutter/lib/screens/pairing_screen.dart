@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -487,6 +489,7 @@ class _Spake2PairingTab extends StatefulWidget {
 class _Spake2PairingTabState extends State<_Spake2PairingTab> {
   final _passphraseCtrl = TextEditingController();
   final _peerMsgCtrl = TextEditingController();
+  final _peerBundleCtrl = TextEditingController();
   final _peerMacCtrl = TextEditingController();
   final _peerLabelCtrl = TextEditingController();
   final _peerNodeIdCtrl = TextEditingController();
@@ -495,8 +498,11 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
   final _peerDirectAddrsCtrl = TextEditingController();
 
   static final RegExp _hex64Regex = RegExp(r'^[0-9a-fA-F]{64}$');
+  static const String _step1Prefix = 'P2P1:';
+  static const String _confirmPrefix = 'P2PC:';
 
   bool _isInitiator = true;
+  bool _showManualFields = false;
   SpakeStart? _started;
   SpakeConfirm? _confirm;
   String? _localError;
@@ -510,6 +516,7 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
     _countdownTimer?.cancel();
     _passphraseCtrl.dispose();
     _peerMsgCtrl.dispose();
+    _peerBundleCtrl.dispose();
     _peerMacCtrl.dispose();
     _peerLabelCtrl.dispose();
     _peerNodeIdCtrl.dispose();
@@ -517,6 +524,64 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
     _peerDhKeyCtrl.dispose();
     _peerDirectAddrsCtrl.dispose();
     super.dispose();
+  }
+
+  void _generateShortCode() {
+    final rng = Random.secure();
+    String grp() => rng.nextInt(1000).toString().padLeft(3, '0');
+    setState(() {
+      _passphraseCtrl.text = '${grp()}-${grp()}-${grp()}';
+    });
+  }
+
+  String _encodeStep1(String publicMsgB64) => '$_step1Prefix$publicMsgB64';
+
+  String _decodeStep1(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith(_step1Prefix)) {
+      return trimmed.substring(_step1Prefix.length).trim();
+    }
+    return trimmed;
+  }
+
+  String _encodeConfirmBundle(SpakeConfirm c) {
+    final payload = <String, dynamic>{
+      'm': c.confirmMacB64,
+      'n': c.nodeId,
+      's': c.signPubkeyHex,
+      'd': c.dhPubkeyHex,
+      if (c.directAddrs.isNotEmpty) 'a': c.directAddrs,
+    };
+    final b64 = base64Url.encode(utf8.encode(jsonEncode(payload))).replaceAll('=', '');
+    return '$_confirmPrefix$b64';
+  }
+
+  bool _tryApplyConfirmBundle(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith(_confirmPrefix)) return false;
+    final b64Raw = trimmed.substring(_confirmPrefix.length).trim();
+    if (b64Raw.isEmpty) return false;
+    try {
+      final padded = b64Raw.padRight((b64Raw.length + 3) & ~3, '=');
+      final decoded = jsonDecode(utf8.decode(base64Url.decode(padded)));
+      if (decoded is! Map) return false;
+      final mac = decoded['m']?.toString() ?? '';
+      final nodeId = decoded['n']?.toString() ?? '';
+      final signKey = decoded['s']?.toString() ?? '';
+      final dhKey = decoded['d']?.toString() ?? '';
+      final rawAddrs = decoded['a'];
+      final addrs = rawAddrs is List
+          ? rawAddrs.map((dynamic e) => e.toString().trim()).where((String s) => s.isNotEmpty).toList()
+          : const <String>[];
+      _peerMacCtrl.text = mac;
+      _peerNodeIdCtrl.text = nodeId;
+      _peerSignKeyCtrl.text = signKey;
+      _peerDhKeyCtrl.text = dhKey;
+      _peerDirectAddrsCtrl.text = addrs.join(', ');
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   void _startTimer(int expiresAt) {
@@ -571,7 +636,7 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
     try {
       final res = await widget.controller.bridge.spake2ProcessPeerMsg(
         sessionId: started.sessionId,
-        peerMsgB64: _peerMsgCtrl.text,
+        peerMsgB64: _decodeStep1(_peerMsgCtrl.text),
       );
       if (!mounted) return;
       setState(() => _confirm = res);
@@ -588,6 +653,17 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
   Future<void> _verifyConfirmMac() async {
     final started = _started;
     if (started == null || _invalidated) return;
+
+    final bundleText = _peerBundleCtrl.text.trim();
+    if (bundleText.isNotEmpty) {
+      if (!_tryApplyConfirmBundle(bundleText)) {
+        setState(() {
+          _localError =
+              'Codice Conferma non valido: incolla la stringa completa che inizia con "$_confirmPrefix".';
+        });
+        return;
+      }
+    }
 
     final peerMac = _peerMacCtrl.text.trim();
     final peerNodeId = _peerNodeIdCtrl.text.trim();
@@ -646,6 +722,7 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
         _confirm = null;
         _passphraseCtrl.clear();
         _peerMsgCtrl.clear();
+        _peerBundleCtrl.clear();
         _peerMacCtrl.clear();
         _peerLabelCtrl.clear();
         _peerNodeIdCtrl.clear();
@@ -744,15 +821,28 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
                         : null,
                   ),
                   const SizedBox(height: 14),
-                  TextField(
-                    controller: _passphraseCtrl,
-                    obscureText: true,
-                    enabled: _started == null,
-                    decoration: const InputDecoration(
-                      labelText: 'Passphrase condivisa',
-                      hintText: 'Condividila a voce o fuori banda',
-                      prefixIcon: Icon(Icons.key_rounded),
-                    ),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: _passphraseCtrl,
+                          enabled: _started == null,
+                          decoration: const InputDecoration(
+                            labelText: 'Codice / passphrase condivisa',
+                            hintText: 'es. 842-195-307',
+                            prefixIcon: Icon(Icons.key_rounded),
+                          ),
+                        ),
+                      ),
+                      if (_started == null) ...<Widget>[
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: _generateShortCode,
+                          icon: const Icon(Icons.casino_outlined, size: 18),
+                          label: const Text('Genera'),
+                        ),
+                      ],
+                    ],
                   ),
                   const SizedBox(height: 12),
                   if (_started == null)
@@ -763,15 +853,16 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
                     )
                   else ...<Widget>[
                     _CopyableValueBox(
-                      title: '1. Il tuo messaggio pubblico Base64URL',
-                      value: _started!.publicMsgB64,
+                      title: '1. Copia e invia questo Codice 1 al peer',
+                      value: _encodeStep1(_started!.publicMsgB64),
                     ),
                     const SizedBox(height: 12),
                     TextField(
                       controller: _peerMsgCtrl,
                       enabled: !_invalidated && _confirm == null,
                       decoration: const InputDecoration(
-                        labelText: '2. Messaggio pubblico Base64URL del peer',
+                        labelText: '2. Incolla Codice 1 del peer',
+                        hintText: 'P2P1:...',
                         prefixIcon: Icon(Icons.sync_alt_rounded),
                       ),
                     ),
@@ -779,111 +870,111 @@ class _Spake2PairingTabState extends State<_Spake2PairingTab> {
                     if (_confirm == null)
                       FilledButton.icon(
                         onPressed: _invalidated ? null : _processPeerMsg,
-                        icon: const Icon(Icons.calculate_rounded, size: 18),
-                        label: const Text('Elabora messaggio e genera MAC'),
+                        icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                        label: const Text('Genera Codice Conferma'),
                       ),
                     if (_confirm != null) ...<Widget>[
                       const SizedBox(height: 10),
                       _CopyableValueBox(
-                        title: '3. Il tuo MAC di conferma (invia al peer)',
-                        value: _confirm!.confirmMacB64,
+                        title: '3. Copia e invia questo unico Codice Conferma al peer',
+                        value: _encodeConfirmBundle(_confirm!),
                       ),
-                      const SizedBox(height: 8),
-                      _CopyableValueBox(
-                        title: 'Il tuo Node ID (hex 64 char)',
-                        value: _confirm!.nodeId,
-                      ),
-                      const SizedBox(height: 8),
-                      _CopyableValueBox(
-                        title: 'La tua chiave firma Ed25519 (hex 64 char)',
-                        value: _confirm!.signPubkeyHex,
-                      ),
-                      const SizedBox(height: 8),
-                      _CopyableValueBox(
-                        title: 'La tua chiave DH X25519 (hex 64 char)',
-                        value: _confirm!.dhPubkeyHex,
-                      ),
-                      if (_confirm!.directAddrs.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 8),
-                        _CopyableValueBox(
-                          title: 'I tuoi indirizzi diretti',
-                          value: _confirm!.directAddrs.join(', '),
-                        ),
-                      ],
                       const SizedBox(height: 12),
-                      Text(
-                        'Ottieni questi dati dal peer insieme al MAC di conferma — '
-                        'vengono autenticati crittograficamente dal MAC SPAKE2 contro attacchi MitM.',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                      const SizedBox(height: 10),
                       TextField(
                         key: const Key('spake2_peer_label_field'),
                         controller: _peerLabelCtrl,
                         enabled: !_invalidated,
                         decoration: const InputDecoration(
                           labelText: 'Nome contatto peer',
+                          prefixIcon: Icon(Icons.person_outline_rounded),
                         ),
                       ),
                       const SizedBox(height: 10),
                       TextField(
-                        key: const Key('spake2_peer_mac_field'),
-                        controller: _peerMacCtrl,
+                        key: const Key('spake2_peer_bundle_field'),
+                        controller: _peerBundleCtrl,
                         enabled: !_invalidated,
+                        onChanged: (String value) {
+                          if (_tryApplyConfirmBundle(value)) {
+                            setState(() => _localError = null);
+                          }
+                        },
                         decoration: const InputDecoration(
-                          labelText: '4. MAC di conferma del peer (Base64URL)',
+                          labelText: '4. Incolla Codice Conferma del peer',
+                          hintText: 'P2PC:...',
+                          helperText:
+                              'Include e autentica automaticamente MAC, chiavi e indirizzi contro MitM.',
                           prefixIcon: Icon(Icons.verified_rounded),
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        key: const Key('spake2_peer_node_id_field'),
-                        controller: _peerNodeIdCtrl,
-                        enabled: !_invalidated,
-                        decoration: const InputDecoration(
-                          labelText: 'Node ID peer (hex 64 caratteri)',
-                          prefixIcon: Icon(Icons.fingerprint_rounded),
+                      const SizedBox(height: 4),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        initiallyExpanded: _showManualFields,
+                        onExpansionChanged: (bool open) {
+                          setState(() => _showManualFields = open);
+                        },
+                        title: Text(
+                          'Dettagli tecnici / inserimento manuale',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        key: const Key('spake2_peer_sign_key_field'),
-                        controller: _peerSignKeyCtrl,
-                        enabled: !_invalidated,
-                        decoration: const InputDecoration(
-                          labelText: 'Chiave firma Ed25519 peer (hex 64 caratteri)',
-                          prefixIcon: Icon(Icons.draw_outlined),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        key: const Key('spake2_peer_dh_key_field'),
-                        controller: _peerDhKeyCtrl,
-                        enabled: !_invalidated,
-                        decoration: const InputDecoration(
-                          labelText: 'Chiave DH X25519 peer (hex 64 caratteri)',
-                          prefixIcon: Icon(Icons.lock_person_outlined),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        key: const Key('spake2_peer_direct_addrs_field'),
-                        controller: _peerDirectAddrsCtrl,
-                        enabled: !_invalidated,
-                        decoration: const InputDecoration(
-                          labelText: 'Indirizzi diretti peer (opzionali, separati da virgola)',
-                          hintText: 'es. 192.168.1.24:4433, 10.0.0.5:4433',
-                          prefixIcon: Icon(Icons.router_outlined),
-                        ),
+                        children: <Widget>[
+                          const SizedBox(height: 6),
+                          TextField(
+                            key: const Key('spake2_peer_mac_field'),
+                            controller: _peerMacCtrl,
+                            enabled: !_invalidated,
+                            decoration: const InputDecoration(
+                              labelText: 'MAC di conferma (Base64URL)',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const Key('spake2_peer_node_id_field'),
+                            controller: _peerNodeIdCtrl,
+                            enabled: !_invalidated,
+                            decoration: const InputDecoration(
+                              labelText: 'Node ID peer (hex 64 char)',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const Key('spake2_peer_sign_key_field'),
+                            controller: _peerSignKeyCtrl,
+                            enabled: !_invalidated,
+                            decoration: const InputDecoration(
+                              labelText: 'Chiave firma Ed25519 peer (hex 64 char)',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const Key('spake2_peer_dh_key_field'),
+                            controller: _peerDhKeyCtrl,
+                            enabled: !_invalidated,
+                            decoration: const InputDecoration(
+                              labelText: 'Chiave DH X25519 peer (hex 64 char)',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            key: const Key('spake2_peer_direct_addrs_field'),
+                            controller: _peerDirectAddrsCtrl,
+                            enabled: !_invalidated,
+                            decoration: const InputDecoration(
+                              labelText: 'Indirizzi diretti peer (virgola)',
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
                       ),
                       const SizedBox(height: 12),
                       FilledButton.icon(
                         key: const Key('spake2_verify_button'),
                         onPressed: _invalidated ? null : _verifyConfirmMac,
                         icon: const Icon(Icons.check_circle_outline_rounded),
-                        label: const Text('Verifica MAC e completa pairing'),
+                        label: const Text('Verifica e completa pairing'),
                       ),
                     ],
                     const SizedBox(height: 8),

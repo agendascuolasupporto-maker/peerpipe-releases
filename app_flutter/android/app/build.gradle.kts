@@ -74,6 +74,10 @@ flutter {
     source = "../.."
 }
 
+dependencies {
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+}
+
 val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
     group = "build"
     description = "Compiles core_rust Android shared libraries via cargo-ndk into src/main/jniLibs"

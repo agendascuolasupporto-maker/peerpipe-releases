@@ -14,6 +14,9 @@ part 'api.freezed.dart';
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Drains all queued bridge events (ready for polling or forwarding to a `StreamSink`).
+///
+/// Also checks the node's lock-free `state_dirty` flag so incoming QUIC/gossip offers,
+/// remote accept/reject responses, and group updates surface automatically in real time.
 Future<List<BridgeEventDto>> drainEvents() =>
     RustLib.instance.api.crateApiDrainEvents();
 
@@ -495,6 +498,7 @@ class TransferItemDto {
   final String blobHashHex;
   final String? groupIdHex;
   final String? senderNodeId;
+  final bool isIncoming;
   final TransferStatusDto status;
   final int seederCount;
   final int progressPercent;
@@ -510,6 +514,7 @@ class TransferItemDto {
     required this.blobHashHex,
     this.groupIdHex,
     this.senderNodeId,
+    required this.isIncoming,
     required this.status,
     required this.seederCount,
     required this.progressPercent,
@@ -527,6 +532,7 @@ class TransferItemDto {
       blobHashHex.hashCode ^
       groupIdHex.hashCode ^
       senderNodeId.hashCode ^
+      isIncoming.hashCode ^
       status.hashCode ^
       seederCount.hashCode ^
       progressPercent.hashCode ^
@@ -546,6 +552,7 @@ class TransferItemDto {
           blobHashHex == other.blobHashHex &&
           groupIdHex == other.groupIdHex &&
           senderNodeId == other.senderNodeId &&
+          isIncoming == other.isIncoming &&
           status == other.status &&
           seederCount == other.seederCount &&
           progressPercent == other.progressPercent &&

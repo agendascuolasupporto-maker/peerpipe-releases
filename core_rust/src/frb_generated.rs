@@ -1463,6 +1463,7 @@ impl SseDecode for crate::api::TransferItemDto {
         let mut var_blobHashHex = <String>::sse_decode(deserializer);
         let mut var_groupIdHex = <Option<String>>::sse_decode(deserializer);
         let mut var_senderNodeId = <Option<String>>::sse_decode(deserializer);
+        let mut var_isIncoming = <bool>::sse_decode(deserializer);
         let mut var_status = <crate::api::TransferStatusDto>::sse_decode(deserializer);
         let mut var_seederCount = <u32>::sse_decode(deserializer);
         let mut var_progressPercent = <u8>::sse_decode(deserializer);
@@ -1477,6 +1478,7 @@ impl SseDecode for crate::api::TransferItemDto {
             blob_hash_hex: var_blobHashHex,
             group_id_hex: var_groupIdHex,
             sender_node_id: var_senderNodeId,
+            is_incoming: var_isIncoming,
             status: var_status,
             seeder_count: var_seederCount,
             progress_percent: var_progressPercent,
@@ -1814,6 +1816,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::TransferItemDto {
             self.blob_hash_hex.into_into_dart().into_dart(),
             self.group_id_hex.into_into_dart().into_dart(),
             self.sender_node_id.into_into_dart().into_dart(),
+            self.is_incoming.into_into_dart().into_dart(),
             self.status.into_into_dart().into_dart(),
             self.seeder_count.into_into_dart().into_dart(),
             self.progress_percent.into_into_dart().into_dart(),
@@ -2137,6 +2140,7 @@ impl SseEncode for crate::api::TransferItemDto {
         <String>::sse_encode(self.blob_hash_hex, serializer);
         <Option<String>>::sse_encode(self.group_id_hex, serializer);
         <Option<String>>::sse_encode(self.sender_node_id, serializer);
+        <bool>::sse_encode(self.is_incoming, serializer);
         <crate::api::TransferStatusDto>::sse_encode(self.status, serializer);
         <u32>::sse_encode(self.seeder_count, serializer);
         <u8>::sse_encode(self.progress_percent, serializer);

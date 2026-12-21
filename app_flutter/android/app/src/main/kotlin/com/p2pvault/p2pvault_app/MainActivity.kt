@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import com.journeyapps.barcodescanner.CaptureActivity
 import java.io.File
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -150,32 +151,51 @@ class MainActivity : FlutterActivity() {
 
     private fun handleScanQrCode(result: MethodChannel.Result) {
         pendingQrResult?.success(null)
-        pendingQrResult = null
+        pendingQrResult = result
 
-        val scanIntent = Intent(ACTION_ZXING_SCAN).apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
-        }
-
-        val resolved = try {
-            scanIntent.resolveActivity(packageManager) != null
-        } catch (_: SecurityException) {
-            false
-        }
-        if (!resolved) {
-            result.success(null)
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CODE_CAMERA)
             return
         }
 
-        pendingQrResult = result
+        launchEmbeddedQrScanner()
+    }
+
+    private fun launchEmbeddedQrScanner() {
+        val scanIntent = Intent(this, CaptureActivity::class.java).apply {
+            action = ACTION_ZXING_SCAN
+            putExtra("SCAN_MODE", "QR_CODE_MODE")
+            putExtra("PROMPT_MESSAGE", "Inquadra il QR Code di invito P2PVault")
+            putExtra("BEEP_ENABLED", false)
+            putExtra("SCAN_ORIENTATION_LOCKED", false)
+        }
         try {
             @Suppress("DEPRECATION")
             startActivityForResult(scanIntent, REQUEST_CODE_QR_SCAN)
         } catch (_: ActivityNotFoundException) {
+            pendingQrResult?.success(null)
             pendingQrResult = null
-            result.success(null)
         } catch (_: SecurityException) {
+            pendingQrResult?.success(null)
             pendingQrResult = null
-            result.success(null)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CODE_CAMERA) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                launchEmbeddedQrScanner()
+            } else {
+                pendingQrResult?.success(null)
+                pendingQrResult = null
+            }
         }
     }
 
@@ -271,5 +291,6 @@ class MainActivity : FlutterActivity() {
 
         private const val REQUEST_CODE_QR_SCAN = 4001
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 4002
+        private const val REQUEST_CODE_CAMERA = 4003
     }
 }

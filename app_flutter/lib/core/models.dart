@@ -245,6 +245,7 @@ class TransferItem {
     required this.blobHashHex,
     this.groupIdHex,
     this.senderNodeId,
+    this.isIncoming = true,
     required this.status,
     required this.seederCount,
     required this.progressPercent,
@@ -260,17 +261,19 @@ class TransferItem {
   final String blobHashHex;
   final String? groupIdHex;
   final String? senderNodeId;
+  final bool isIncoming;
   final TransferStatus status;
   final int seederCount;
   final int progressPercent;
   final int createdAt;
 
-  bool get isIncomingStandby => status == TransferStatus.standby;
+  bool get isIncomingStandby => isIncoming && status == TransferStatus.standby;
 
   TransferItem copyWith({
     TransferStatus? status,
     int? seederCount,
     int? progressPercent,
+    bool? isIncoming,
   }) {
     return TransferItem(
       fileIdHex: fileIdHex,
@@ -282,6 +285,7 @@ class TransferItem {
       blobHashHex: blobHashHex,
       groupIdHex: groupIdHex,
       senderNodeId: senderNodeId,
+      isIncoming: isIncoming ?? this.isIncoming,
       status: status ?? this.status,
       seederCount: seederCount ?? this.seederCount,
       progressPercent: progressPercent ?? this.progressPercent,

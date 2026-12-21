@@ -1516,8 +1516,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TransferItemDto dco_decode_transfer_item_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return TransferItemDto(
       fileIdHex: dco_decode_String(arr[0]),
       displayName: dco_decode_String(arr[1]),
@@ -1528,10 +1528,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       blobHashHex: dco_decode_String(arr[6]),
       groupIdHex: dco_decode_opt_String(arr[7]),
       senderNodeId: dco_decode_opt_String(arr[8]),
-      status: dco_decode_transfer_status_dto(arr[9]),
-      seederCount: dco_decode_u_32(arr[10]),
-      progressPercent: dco_decode_u_8(arr[11]),
-      createdAt: dco_decode_u_64(arr[12]),
+      isIncoming: dco_decode_bool(arr[9]),
+      status: dco_decode_transfer_status_dto(arr[10]),
+      seederCount: dco_decode_u_32(arr[11]),
+      progressPercent: dco_decode_u_8(arr[12]),
+      createdAt: dco_decode_u_64(arr[13]),
     );
   }
 
@@ -1905,6 +1906,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_blobHashHex = sse_decode_String(deserializer);
     var var_groupIdHex = sse_decode_opt_String(deserializer);
     var var_senderNodeId = sse_decode_opt_String(deserializer);
+    var var_isIncoming = sse_decode_bool(deserializer);
     var var_status = sse_decode_transfer_status_dto(deserializer);
     var var_seederCount = sse_decode_u_32(deserializer);
     var var_progressPercent = sse_decode_u_8(deserializer);
@@ -1919,6 +1921,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       blobHashHex: var_blobHashHex,
       groupIdHex: var_groupIdHex,
       senderNodeId: var_senderNodeId,
+      isIncoming: var_isIncoming,
       status: var_status,
       seederCount: var_seederCount,
       progressPercent: var_progressPercent,
@@ -2290,6 +2293,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.blobHashHex, serializer);
     sse_encode_opt_String(self.groupIdHex, serializer);
     sse_encode_opt_String(self.senderNodeId, serializer);
+    sse_encode_bool(self.isIncoming, serializer);
     sse_encode_transfer_status_dto(self.status, serializer);
     sse_encode_u_32(self.seederCount, serializer);
     sse_encode_u_8(self.progressPercent, serializer);

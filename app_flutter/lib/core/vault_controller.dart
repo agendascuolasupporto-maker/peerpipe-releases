@@ -97,7 +97,7 @@ class VaultController extends ChangeNotifier {
   VaultBridgeService get bridge => _bridge;
 
   int get standbyCount =>
-      _transfers.where((t) => t.status == TransferStatus.standby).length;
+      _transfers.where((t) => t.isIncomingStandby).length;
 
   void setSelectedTab(int index) {
     if (_selectedTabIndex == index) return;
@@ -514,13 +514,15 @@ class VaultController extends ChangeNotifier {
       case TransferUpdatedEvent(:final transfer):
         final list = List<TransferItem>.from(_transfers);
         final idx = list.indexWhere((t) => t.fileIdHex == transfer.fileIdHex);
+        final wasAlreadyIncomingStandby =
+            idx >= 0 && list[idx].isIncomingStandby;
         if (idx >= 0) {
           list[idx] = transfer;
         } else {
           list.insert(0, transfer);
         }
         _transfers = list;
-        if (transfer.status == TransferStatus.standby) {
+        if (transfer.isIncomingStandby && !wasAlreadyIncomingStandby) {
           _nativeChannel.showNativeNotification(
             title: 'Nuova offerta in attesa',
             body: 'File cifrato ricevuto: tocca per accettare o rifiutare.',

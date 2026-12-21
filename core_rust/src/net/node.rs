@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -221,6 +222,7 @@ impl StoreHolder {
 struct ControlContext {
     keys: Arc<DerivedKeys>,
     state: Arc<Mutex<NodeState>>,
+    state_dirty: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for ControlContext {
@@ -267,6 +269,9 @@ impl ProtocolHandler for ControlContext {
             } else {
                 let ack_ok =
                     handle_verified_envelope(&mut guard, &self.keys, remote_id, &envelope);
+                if ack_ok {
+                    self.state_dirty.store(true, Ordering::Release);
+                }
                 EnvelopePayload::ControlAck(ControlAckPayload {
                     acked_nonce: envelope.msg_nonce,
                     ok: ack_ok,
@@ -468,6 +473,7 @@ pub struct P2pNode {
     state: Arc<Mutex<NodeState>>,
     group_senders: GroupSenderMap,
     gossip_tasks: GroupTaskMap,
+    state_dirty: Arc<AtomicBool>,
     blobs_dir: PathBuf,
     network_mode: NetworkMode,
 }
@@ -528,10 +534,12 @@ impl P2pNode {
             metadata,
         }));
 
+        let state_dirty = Arc::new(AtomicBool::new(false));
         let blobs_proto = BlobsProtocol::new(store.as_store(), None);
         let ctrl_proto = ControlContext {
             keys: Arc::clone(&keys),
             state: Arc::clone(&state),
+            state_dirty: Arc::clone(&state_dirty),
         };
 
         let router = Router::builder(endpoint.clone())
@@ -550,9 +558,16 @@ impl P2pNode {
             state,
             group_senders: Arc::new(Mutex::new(HashMap::new())),
             gossip_tasks: Arc::new(Mutex::new(HashMap::new())),
+            state_dirty,
             blobs_dir,
             network_mode: config.network_mode,
         })
+    }
+
+    /// Returns `true` and clears the dirty flag if background network tasks
+    /// mutated offers, transfer statuses, or group state since the last check.
+    pub fn take_state_dirty(&self) -> bool {
+        self.state_dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Returns this node's 32-byte Iroh `EndpointId` (Ed25519 public key bytes).
@@ -718,18 +733,21 @@ impl P2pNode {
 
         let state = Arc::clone(&self.state);
         let lookup = self.memory_lookup.clone();
+        let state_dirty = Arc::clone(&self.state_dirty);
         let gid = *group_id;
         let handle = tokio::spawn(async move {
             while let Some(event) = receiver.next().await {
                 if let Ok(GossipEvent::Received(msg)) = event {
                     let mut guard = state.lock().await;
-                    let _ = ingest_group_gossip_cbor(
+                    if let Ok(true) = ingest_group_gossip_cbor(
                         &mut guard,
                         &lookup,
                         &gid,
                         msg.content.as_ref(),
                         now_unix_s(),
-                    );
+                    ) {
+                        state_dirty.store(true, Ordering::Release);
+                    }
                 }
             }
         });
@@ -924,6 +942,9 @@ impl P2pNode {
                     new_offers += 1;
                 }
             }
+        }
+        if new_offers > 0 {
+            self.state_dirty.store(true, Ordering::Release);
         }
         Ok(new_offers)
     }

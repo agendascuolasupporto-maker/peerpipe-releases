@@ -92,6 +92,7 @@ pub struct TransferItemDto {
     pub blob_hash_hex: String,
     pub group_id_hex: Option<String>,
     pub sender_node_id: Option<String>,
+    pub is_incoming: bool,
     pub status: TransferStatusDto,
     pub seeder_count: u32,
     pub progress_percent: u8,
@@ -185,11 +186,48 @@ fn push_event(event: BridgeEventDto) {
 }
 
 /// Drains all queued bridge events (ready for polling or forwarding to a `StreamSink`).
+///
+/// Also checks the node's lock-free `state_dirty` flag so incoming QUIC/gossip offers,
+/// remote accept/reject responses, and group updates surface automatically in real time.
 pub fn drain_events() -> Vec<BridgeEventDto> {
-    match EVENT_QUEUE.lock() {
+    let mut events: Vec<BridgeEventDto> = match EVENT_QUEUE.lock() {
         Ok(mut queue) => queue.drain(..).collect(),
         Err(_) => Vec::new(),
+    };
+
+    if let Ok(guard) = RUNTIME.try_lock() {
+        if let Some(s) = guard.as_ref() {
+            if s.node.take_state_dirty() {
+                let transfers = s.runtime.block_on(s.node.list_transfers());
+                let mut active_seeders = 0u32;
+                for t in transfers {
+                    let rec = s.runtime.block_on(s.node.get_vault_record(&t.file_id));
+                    let seeders = s.runtime.block_on(s.node.list_group_seeders(&t.file_id));
+                    let seeder_count =
+                        seeders.len().max(usize::from(t.status == WireTransferStatus::Seeding))
+                            as u32;
+                    if t.status == WireTransferStatus::Seeding {
+                        active_seeders = active_seeders.saturating_add(1);
+                    }
+                    let dto = transfer_summary_to_dto(&t, rec.as_ref(), seeder_count);
+                    events.push(BridgeEventDto::TransferUpdated(dto));
+                }
+                let groups = s.runtime.block_on(s.node.list_groups());
+                for g in &groups {
+                    events.push(BridgeEventDto::GroupUpdated(group_to_dto(
+                        g,
+                        &s.node.sign_pubkey(),
+                    )));
+                }
+                events.push(BridgeEventDto::NodeStatusChanged {
+                    online: true,
+                    active_seeders,
+                });
+            }
+        }
     }
+
+    events
 }
 
 /// Returns `true` if a protected vault seed exists inside `state_dir`.
@@ -836,7 +874,7 @@ pub fn send_file_1v1(
             .runtime
             .block_on(s.node.get_vault_record(&file_id))
             .ok_or_else(|| "vault record missing after send".to_string())?;
-        let dto = record_to_transfer_dto(&rec, Some(contact_node_id), 1);
+        let dto = record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
         push_event(BridgeEventDto::TransferUpdated(dto.clone()));
         Ok(dto)
     })
@@ -868,7 +906,7 @@ pub fn send_file_to_group(
             .runtime
             .block_on(s.node.get_vault_record(&file_id))
             .ok_or_else(|| "vault record missing after group send".to_string())?;
-        let dto = record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), 1);
+        let dto = record_to_transfer_dto(&rec, Some(hex::encode(s.node.node_id())), false, 1);
         push_event(BridgeEventDto::TransferUpdated(dto.clone()));
         Ok(dto)
     })
@@ -917,6 +955,7 @@ pub fn accept_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
             blob_hash_hex: hex::encode(accepted.vaultblob_blake3),
             group_id_hex: rec.and_then(|r| r.group_id.map(hex::encode)),
             sender_node_id: None,
+            is_incoming: true,
             status: TransferStatusDto::Seeding,
             seeder_count: seeders.len().max(1) as u32,
             progress_percent: 100,
@@ -1211,6 +1250,7 @@ fn record_to_vault_file_dto(rec: &VaultRecord) -> VaultFileDto {
 fn record_to_transfer_dto(
     rec: &VaultRecord,
     sender_node_id: Option<String>,
+    is_incoming: bool,
     seeder_count: u32,
 ) -> TransferItemDto {
     let status = vault_status_to_dto(rec.transfer_status);
@@ -1224,6 +1264,7 @@ fn record_to_transfer_dto(
         blob_hash_hex: hex::encode(rec.blob_hash),
         group_id_hex: rec.group_id.map(hex::encode),
         sender_node_id,
+        is_incoming,
         status,
         seeder_count,
         progress_percent: if status == TransferStatusDto::Seeding {
@@ -1265,6 +1306,7 @@ fn transfer_summary_to_dto(
         blob_hash_hex: hex::encode(t.vaultblob_blake3),
         group_id_hex: t.group_id.map(hex::encode),
         sender_node_id: Some(hex::encode(t.peer_node_id)),
+        is_incoming: t.incoming,
         status,
         seeder_count,
         progress_percent: if status == TransferStatusDto::Seeding {
