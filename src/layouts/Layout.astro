@@ -1,0 +1,65 @@
+---
+import PortalTunnel from '../components/PortalTunnel.astro';
+import '@fontsource/space-grotesk/400.css';
+import '@fontsource/space-grotesk/500.css';
+import '@fontsource/space-grotesk/600.css';
+import '@fontsource/space-grotesk/700.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/700.css';
+import '../styles/tokens.css';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = 'PeerPipe — Trasferimento file P2P cifrato zero-knowledge',
+  description = 'Sposta i tuoi file da dispositivo a dispositivo. Zero cloud, zero installazione. Cifratura locale XChaCha20-Poly1305 e chiavi protette con Argon2id.',
+} = Astro.props;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content={description} />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self';"
+    />
+    <title>{title}</title>
+  </head>
+  <body class="bg-bg text-text font-sans selection:bg-accent selection:text-on-accent">
+    <PortalTunnel />
+    <a
+      href="#contenuto-principale"
+      class="sr-only-focusable fixed top-3 left-3 z-50 rounded-md bg-accent px-4 py-2 font-mono text-sm font-bold text-on-accent shadow-pop"
+    >
+      Salta al contenuto principale
+    </a>
+    <header class="sticky top-0 z-40 border-b border-border bg-bg/90 backdrop-blur">
+      <div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 md:px-6">
+        <a
+          href="#hero"
+          class="inline-flex items-center gap-2 rounded-sm font-mono text-base font-bold tracking-tight text-text transition-colors duration-fast ease-standard hover:text-accent"
+        >
+          <span aria-hidden="true" class="inline-block h-3 w-3 rounded-pill bg-accent shadow-pop"></span>
+          <span>PeerPipe</span>
+        </a>
+        <nav aria-label="Navigazione principale" class="flex items-center gap-4 md:gap-6">
+          <a href="#simulatore" class="text-sm text-text-muted transition-colors duration-fast ease-standard hover:text-text">Simulatore</a>
+          <a href="#architettura" class="hidden text-sm text-text-muted transition-colors duration-fast ease-standard hover:text-text sm:inline">Sicurezza</a>
+          <a href="#download" class="text-sm text-text-muted transition-colors duration-fast ease-standard hover:text-text">Download</a>
+          <a href="#faq" class="hidden text-sm text-text-muted transition-colors duration-fast ease-standard hover:text-text md:inline">FAQ</a>
+        </nav>
+      </div>
+    </header>
+    <main id="contenuto-principale">
+      <slot />
+    </main>
+  </body>
+</html>
