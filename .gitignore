@@ -51,3 +51,7 @@ key.properties
 **/key.properties
 .env
 .env.*
+
+# Local workflow notes
+deploy.md
+replica/

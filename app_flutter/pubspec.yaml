@@ -1,5 +1,5 @@
 name: p2pvault_app
-description: "P2PVault - Zero-account E2E-encrypted P2P file sharing and local vault."
+description: "PeerPipe - Zero-account E2E-encrypted P2P file sharing and local vault."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
