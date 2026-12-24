@@ -6,17 +6,17 @@
                                       "label":  "Windows Portable (.exe)",
                                       "fileName":  "PeerPipe-1.0.0-win-x64-portable.exe",
                                       "url":  "https://github.com/agendascuolasupporto-maker/peerpipe-releases/releases/download/v1.0.0/PeerPipe-1.0.0-win-x64-portable.exe",
-                                      "size":  "20.6 MB",
+                                      "size":  "20.5 MB",
                                       "requirements":  "Windows 10 / 11 (64-bit) — nessuna installazione",
-                                      "sha256":  "d3c0f3ffc6246b132ddfba20a66ac3a65622d7a8087e32121086eb310756bd92"
+                                      "sha256":  "26afa95a952968c6a521308f58b665f8ac4d984bf1092c12734bc581c8eb07ab"
                                   },
                       "android":  {
                                       "label":  "Android (.apk)",
                                       "fileName":  "PeerPipe-1.0.0-android-universal.apk",
                                       "url":  "https://github.com/agendascuolasupporto-maker/peerpipe-releases/releases/download/v1.0.0/PeerPipe-1.0.0-android-universal.apk",
-                                      "size":  "87.2 MB",
+                                      "size":  "87.1 MB",
                                       "requirements":  "Android 10 o successivo — APK firmato",
-                                      "sha256":  "7353b2a3f2e2a6381f3e101ceaf348c0ad1c208c5e5fa0837521c8bff0bd9270"
+                                      "sha256":  "fd6f3314bc6cbea80356c27e455815b21fd2597e4d04b74efe60e4c07cbcde1c"
                                   }
                   }
 }
