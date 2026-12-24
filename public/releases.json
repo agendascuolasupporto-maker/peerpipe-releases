@@ -1,0 +1,22 @@
+{
+    "version":  "1.0.0",
+    "releasedAt":  "2026-12-23",
+    "platforms":  {
+                      "windows":  {
+                                      "label":  "Windows Portable (.exe)",
+                                      "fileName":  "PeerPipe-1.0.0-win-x64-portable.exe",
+                                      "url":  "https://github.com/agendascuolasupporto-maker/peerpipe-releases/releases/download/v1.0.0/PeerPipe-1.0.0-win-x64-portable.exe",
+                                      "size":  "20.6 MB",
+                                      "requirements":  "Windows 10 / 11 (64-bit) — nessuna installazione",
+                                      "sha256":  "d3c0f3ffc6246b132ddfba20a66ac3a65622d7a8087e32121086eb310756bd92"
+                                  },
+                      "android":  {
+                                      "label":  "Android (.apk)",
+                                      "fileName":  "PeerPipe-1.0.0-android-universal.apk",
+                                      "url":  "https://github.com/agendascuolasupporto-maker/peerpipe-releases/releases/download/v1.0.0/PeerPipe-1.0.0-android-universal.apk",
+                                      "size":  "87.2 MB",
+                                      "requirements":  "Android 10 o successivo — APK firmato",
+                                      "sha256":  "7353b2a3f2e2a6381f3e101ceaf348c0ad1c208c5e5fa0837521c8bff0bd9270"
+                                  }
+                  }
+}

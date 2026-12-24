@@ -53,7 +53,7 @@ void main() {
     await tester.pumpWidget(P2PVaultApp(controller: controller));
     await tester.pumpAndSettle();
 
-    expect(find.text('Benvenuto in P2PVault'), findsOneWidget);
+    expect(find.text('Benvenuto in PeerPipe'), findsOneWidget);
 
     await tester.enterText(
       find.byKey(const Key('onboarding_nickname_field')),
@@ -115,6 +115,10 @@ void main() {
     // Navigate to Transfers and verify Standby Accept flow
     await tester.tap(find.text('Trasferimenti'));
     await tester.pumpAndSettle();
+    if (find.text('Coda').evaluate().isNotEmpty) {
+      await tester.tap(find.text('Coda'));
+      await tester.pumpAndSettle();
+    }
 
     final pending = controller.transfers
         .firstWhere((t) => t.status == TransferStatus.standby);
@@ -151,6 +155,10 @@ void main() {
 
     await tester.pumpWidget(P2PVaultApp(controller: controller));
     await tester.pumpAndSettle();
+    if (find.text('Coda').evaluate().isNotEmpty) {
+      await tester.tap(find.text('Coda'));
+      await tester.pumpAndSettle();
+    }
 
     final pending = controller.transfers
         .firstWhere((t) => t.status == TransferStatus.standby);

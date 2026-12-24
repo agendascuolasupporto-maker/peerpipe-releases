@@ -495,7 +495,7 @@ void P2pVaultBridge::EnsureAppUserModelIdRegistered() {
   if (::RegCreateKeyExW(HKEY_CURRENT_USER, key_path.c_str(), 0, nullptr,
                         REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key,
                         &disp) == ERROR_SUCCESS) {
-    constexpr wchar_t kDisplayName[] = L"P2PVault";
+    constexpr wchar_t kDisplayName[] = L"PeerPipe";
     ::RegSetValueExW(
         key, L"DisplayName", 0, REG_SZ,
         reinterpret_cast<const BYTE*>(kDisplayName),
@@ -1014,7 +1014,7 @@ void P2pVaultBridge::HandleShowNativeNotification(
   const bool toast_ok =
       ShowToastNotification(title, body, safe_file_id, show_actions);
   if (!toast_ok && system_tray_ != nullptr) {
-    system_tray_->ShowBalloon(title.empty() ? L"P2PVault" : title, body);
+    system_tray_->ShowBalloon(title.empty() ? L"PeerPipe" : title, body);
   }
 
   result->Success(flutter::EncodableValue());
@@ -1036,7 +1036,7 @@ bool P2pVaultBridge::ShowToastNotification(const std::wstring& title,
           ABI::Windows::UI::Notifications::ToastNotification*, IInspectable*>;
 
   const std::wstring safe_title =
-      EscapeXml(title.empty() ? L"P2PVault" : title);
+      EscapeXml(title.empty() ? L"PeerPipe" : title);
   const std::wstring safe_body = EscapeXml(body);
 
   std::wstring xml =

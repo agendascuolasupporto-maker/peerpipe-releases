@@ -166,7 +166,7 @@ class MainActivity : FlutterActivity() {
         val scanIntent = Intent(this, CaptureActivity::class.java).apply {
             action = ACTION_ZXING_SCAN
             putExtra("SCAN_MODE", "QR_CODE_MODE")
-            putExtra("PROMPT_MESSAGE", "Inquadra il QR Code di invito P2PVault")
+            putExtra("PROMPT_MESSAGE", "Inquadra il QR Code di invito PeerPipe")
             putExtra("BEEP_ENABLED", false)
             putExtra("SCAN_ORIENTATION_LOCKED", false)
         }

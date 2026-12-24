@@ -203,7 +203,7 @@ void SystemTray::ShowContextMenu(HWND hwnd) {
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   }
 
-  ::AppendMenuW(menu, MF_STRING, kCmdOpenApp, L"Apri P2PVault");
+  ::AppendMenuW(menu, MF_STRING, kCmdOpenApp, L"Apri PeerPipe");
   ::AppendMenuW(menu, MF_STRING, kCmdQuit, L"Chiudi definitivamente");
 
   ::SetMenuDefaultItem(menu, kCmdOpenApp, FALSE);
@@ -249,9 +249,9 @@ void SystemTray::ShowContextMenu(HWND hwnd) {
 
 std::wstring SystemTray::BuildTooltipText() const {
   if (!online_) {
-    return L"P2PVault - Nodo offline / Vault bloccato";
+    return L"PeerPipe - Nodo offline / Vault bloccato";
   }
-  return L"P2PVault - Attivo (" + std::to_wstring(standby_count_) +
+  return L"PeerPipe - Attivo (" + std::to_wstring(standby_count_) +
          L" in attesa, " + std::to_wstring(active_seeders_) + L" seeder)";
 }
 

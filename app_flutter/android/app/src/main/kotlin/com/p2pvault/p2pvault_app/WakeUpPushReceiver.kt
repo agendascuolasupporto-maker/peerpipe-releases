@@ -38,7 +38,7 @@ object WakeUpPushHandler {
                 RustVaultBridge.WakeUpKind.FILE_OFFER -> {
                     LocalNotificationHelper.showPrivacyNotification(
                         context = context,
-                        title = "P2PVault",
+                        title = "PeerPipe",
                         body = "Nuovo file in attesa nel vault",
                     )
                     true
@@ -46,7 +46,7 @@ object WakeUpPushHandler {
                 RustVaultBridge.WakeUpKind.GROUP_OFFER -> {
                     LocalNotificationHelper.showPrivacyNotification(
                         context = context,
-                        title = "P2PVault",
+                        title = "PeerPipe",
                         body = "Nuovo file cifrato nel gruppo",
                     )
                     true
@@ -54,7 +54,7 @@ object WakeUpPushHandler {
                 RustVaultBridge.WakeUpKind.GROUP_CONTROL -> {
                     LocalNotificationHelper.showPrivacyNotification(
                         context = context,
-                        title = "P2PVault",
+                        title = "PeerPipe",
                         body = "Aggiornamento gruppo cifrato",
                     )
                     true
@@ -75,9 +75,9 @@ object WakeUpPushHandler {
  */
 object LocalNotificationHelper {
     private const val CHANNEL_ID = "p2pvault_wakeup_channel"
-    private const val CHANNEL_NAME = "P2PVault Aggiornamenti"
+    private const val CHANNEL_NAME = "PeerPipe Aggiornamenti"
     private const val CHANNEL_DESCRIPTION = "Notifiche cifrate senza metadati sensibili"
-    private const val DEFAULT_TITLE = "P2PVault"
+    private const val DEFAULT_TITLE = "PeerPipe"
     private const val DEFAULT_BODY = "Nuovo aggiornamento in attesa nel vault"
 
     private val nextNotificationId = AtomicInteger(1000)
