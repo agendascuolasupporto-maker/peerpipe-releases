@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 /// Mandatory blocking modal dialog warning the user that exporting a file
-/// outside P2PVault removes end-to-end encryption and vault protection.
+/// outside PeerPipe removes end-to-end encryption and vault protection.
 ///
 /// Always returns `true` ONLY when the user explicitly confirms; returns `false`
 /// on cancel. Cannot be dismissed by tapping outside (`barrierDismissible: false`).
@@ -94,7 +94,7 @@ class _PrivacyExportDialogState extends State<PrivacyExportDialog> {
                     Text(
                       '• Il file sarà salvato in chiaro sul disco.\n'
                       '• Altre app, servizi cloud o utenti del dispositivo potranno leggerlo.\n'
-                      '• P2PVault non potrà più cifrarlo o revocarne l\'accesso.',
+                      '• PeerPipe non potrà più cifrarlo o revocarne l\'accesso.',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: colorScheme.onErrorContainer,
                             height: 1.4,

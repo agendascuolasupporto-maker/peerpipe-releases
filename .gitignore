@@ -36,3 +36,18 @@ app_flutter/windows/flutter/ephemeral/
 Thumbs.db
 *.swp
 *.swo
+
+# Local build/temp/secrets
+node_modules/
+dist/
+.astro/
+.wrangler/
+test-results/
+app_flutter/android/build/
+portable_launcher/target/
+portable_launcher/payload.zip
+*.bak
+key.properties
+**/key.properties
+.env
+.env.*

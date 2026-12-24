@@ -132,6 +132,39 @@ class _VaultExplorerScreenState extends State<VaultExplorerScreen> {
     );
   }
 
+  Future<void> _handleDelete(VaultFileItem file) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          icon: Icon(Icons.delete_forever_rounded, color: scheme.error, size: 32),
+          title: const Text('Eliminare dal vault?'),
+          content: Text(
+            'Il file cifrato "${file.displayName}" verrà rimosso definitivamente '
+            'da questo dispositivo.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Annulla'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Elimina'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) return;
+    await widget.controller.deleteVaultFile(file.fileIdHex);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -287,6 +320,7 @@ class _VaultExplorerScreenState extends State<VaultExplorerScreen> {
                       groupName: c.groupNameFor(file.groupIdHex),
                       onOpen: () => _handleOpen(file),
                       onExport: () => _handleExport(file),
+                      onDelete: () => _handleDelete(file),
                     );
                   },
                 ),
@@ -302,12 +336,14 @@ class _VaultFileCard extends StatelessWidget {
     required this.groupName,
     required this.onOpen,
     required this.onExport,
+    required this.onDelete,
   });
 
   final VaultFileItem file;
   final String? groupName;
   final VoidCallback onOpen;
   final VoidCallback onExport;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -373,19 +409,29 @@ class _VaultFileCard extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Wrap(
-              spacing: 4,
+              spacing: 0,
               children: <Widget>[
                 IconButton.filledTonal(
                   key: Key('open_file_${file.fileIdHex}'),
                   tooltip: 'Apri con app di sistema',
+                  visualDensity: VisualDensity.compact,
                   onPressed: onOpen,
                   icon: const Icon(Icons.open_in_new_rounded, size: 18),
                 ),
                 IconButton(
                   key: Key('export_file_${file.fileIdHex}'),
                   tooltip: 'Esporta fuori dal vault',
+                  visualDensity: VisualDensity.compact,
                   onPressed: onExport,
-                  icon: const Icon(Icons.download_rounded, size: 20),
+                  icon: const Icon(Icons.download_rounded, size: 19),
+                ),
+                IconButton(
+                  key: Key('delete_file_${file.fileIdHex}'),
+                  tooltip: 'Elimina dal vault',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: onDelete,
+                  color: scheme.error,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 19),
                 ),
               ],
             ),
@@ -452,12 +498,16 @@ class _SmallBadge extends StatelessWidget {
         children: <Widget>[
           Icon(icon, size: 11, color: color),
           const SizedBox(width: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],

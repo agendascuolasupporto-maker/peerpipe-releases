@@ -220,6 +220,22 @@ Future<List<TransferItemDto>> listTransfers() =>
 Future<TransferItemDto> acceptTransfer({required String fileIdHex}) =>
     RustLib.instance.api.crateApiAcceptTransfer(fileIdHex: fileIdHex);
 
+/// Pauses a pending or active transfer.
+Future<TransferItemDto> pauseTransfer({required String fileIdHex}) =>
+    RustLib.instance.api.crateApiPauseTransfer(fileIdHex: fileIdHex);
+
+/// Resumes a paused transfer back to `Standby`.
+Future<TransferItemDto> resumeTransfer({required String fileIdHex}) =>
+    RustLib.instance.api.crateApiResumeTransfer(fileIdHex: fileIdHex);
+
+/// Cancels/stops an active or pending transfer.
+Future<TransferItemDto> cancelTransfer({required String fileIdHex}) =>
+    RustLib.instance.api.crateApiCancelTransfer(fileIdHex: fileIdHex);
+
+/// Permanently deletes a stored `.vaultblob` file and its encrypted metadata entry.
+Future<void> deleteVaultFile({required String fileIdHex}) =>
+    RustLib.instance.api.crateApiDeleteVaultFile(fileIdHex: fileIdHex);
+
 /// Rejects a `Standby` incoming offer (1v1 or group) without downloading any bytes.
 Future<TransferItemDto> rejectTransfer({required String fileIdHex}) =>
     RustLib.instance.api.crateApiRejectTransfer(fileIdHex: fileIdHex);
@@ -559,7 +575,15 @@ class TransferItemDto {
           createdAt == other.createdAt;
 }
 
-enum TransferStatusDto { standby, accepted, downloading, seeding, rejected }
+enum TransferStatusDto {
+  standby,
+  accepted,
+  downloading,
+  paused,
+  seeding,
+  rejected,
+  cancelled,
+}
 
 class VaultFileDto {
   final String fileIdHex;

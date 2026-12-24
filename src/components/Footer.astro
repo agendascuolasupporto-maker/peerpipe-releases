@@ -1,0 +1,19 @@
+---
+interface Props {
+  version: string;
+}
+
+const { version } = Astro.props;
+---
+
+<footer class="py-8">
+  <div class="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-4 font-mono text-xs text-text-muted sm:flex-row sm:items-center md:px-6">
+    <p>PeerPipe · v{version} · Trasferimento diretto P2P zero-knowledge</p>
+    <div class="flex flex-wrap items-center gap-4">
+      <a href="#hero" class="hover:text-accent">Inizio</a>
+      <a href="#simulatore" class="hover:text-accent">Simulatore</a>
+      <a href="#download" class="hover:text-accent">Download</a>
+      <a href="/releases.json" class="hover:text-accent">releases.json</a>
+    </div>
+  </div>
+</footer>

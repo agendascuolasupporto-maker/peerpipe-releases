@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Privacy-first slate-blue and teal Material 3 palette for P2PVault.
+/// Privacy-first slate-blue and teal Material 3 palette for PeerPipe.
 class P2PVaultTheme {
   P2PVaultTheme._();
 

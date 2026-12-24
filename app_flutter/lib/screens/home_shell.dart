@@ -4,7 +4,7 @@ import '../core/models.dart';
 import '../core/vault_controller.dart';
 import 'contacts_groups_screen.dart';
 import 'pairing_screen.dart';
-import 'transfers_screen.dart';
+import 'chats_screen.dart';
 import 'vault_explorer_screen.dart';
 
 /// Adaptive layout shell:
@@ -26,7 +26,7 @@ class HomeShell extends StatelessWidget {
     final standbyCount = c.standbyCount;
     final screens = <Widget>[
       VaultExplorerScreen(controller: c),
-      TransfersScreen(controller: c),
+      ChatsScreen(controller: c),
       ContactsGroupsScreen(controller: c),
       PairingScreen(controller: c),
     ];
@@ -120,7 +120,7 @@ class HomeShell extends StatelessWidget {
         return Scaffold(
           appBar: AppBar(
             title: Text(
-              'P2PVault • ${navLabels[c.selectedTabIndex.clamp(0, navLabels.length - 1)]}',
+              'PeerPipe: ${navLabels[c.selectedTabIndex.clamp(0, navLabels.length - 1)]}',
               style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
             ),
             actions: <Widget>[
@@ -214,7 +214,7 @@ class _SidebarHeader extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'P2PVault',
+                  'PeerPipe',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context)
@@ -289,7 +289,7 @@ class _NodeStatusChip extends StatelessWidget {
     final color = online ? const Color(0xFF059669) : const Color(0xFF64748B);
     final text = compact
         ? (online ? '$activeSeeders seed' : 'Offline')
-        : (online ? 'P2P attivo • $activeSeeders seed' : 'Nodo offline');
+        : (online ? 'P2P attivo â€¢ $activeSeeders seed' : 'Nodo offline');
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(

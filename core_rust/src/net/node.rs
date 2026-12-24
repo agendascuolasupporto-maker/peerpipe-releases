@@ -114,6 +114,7 @@ pub struct TransferSummary {
     pub group_id: Option<[u8; 32]>,
     pub incoming: bool,
     pub status: WireTransferStatus,
+    pub progress_percent: u8,
     pub plaintext_size: u64,
     pub blob_size: u64,
     pub vaultblob_blake3: [u8; 32],
@@ -162,6 +163,7 @@ struct NodeState {
     outgoing_offers: HashMap<[u8; FILE_ID_LEN], OutgoingOffer>,
     group_seeders: HashMap<[u8; FILE_ID_LEN], Vec<SeederInfo>>,
     group_gossip_cache: HashMap<([u8; 32], u64), Vec<Vec<u8>>>,
+    transfer_progress: HashMap<[u8; FILE_ID_LEN], u8>,
     contacts: ContactStore,
     groups: GroupStore,
     metadata: VaultMetadataStore,
@@ -361,6 +363,29 @@ fn handle_verified_envelope(
             if let Some(outgoing) = state.outgoing_offers.get_mut(&update.file_id) {
                 if outgoing.peer_node_id == remote_node_id {
                     outgoing.status = update.status;
+                    let pct = match update.status {
+                        WireTransferStatus::Seeding => 100,
+                        WireTransferStatus::Downloading => 40,
+                        WireTransferStatus::Accepted => 15,
+                        WireTransferStatus::Standby
+                        | WireTransferStatus::Paused
+                        | WireTransferStatus::Rejected
+                        | WireTransferStatus::Cancelled => 0,
+                    };
+                    state.transfer_progress.insert(update.file_id, pct);
+                    return true;
+                }
+            }
+            if let Some(incoming) = state.incoming_offers.get_mut(&update.file_id) {
+                if incoming.peer_node_id == remote_node_id
+                    && matches!(
+                        update.status,
+                        WireTransferStatus::Paused
+                            | WireTransferStatus::Cancelled
+                            | WireTransferStatus::Standby
+                    )
+                {
+                    incoming.status = update.status;
                     return true;
                 }
             }
@@ -535,6 +560,7 @@ impl P2pNode {
             outgoing_offers: HashMap::new(),
             group_seeders: HashMap::new(),
             group_gossip_cache: HashMap::new(),
+            transfer_progress: HashMap::new(),
             contacts,
             groups,
             metadata,
@@ -1396,7 +1422,9 @@ impl P2pNode {
             if let Some(offer) = guard.incoming_offers.get_mut(file_id) {
                 offer.status = WireTransferStatus::Downloading;
             }
+            guard.transfer_progress.insert(*file_id, 25);
         }
+        self.state_dirty.store(true, Ordering::Release);
 
         let iroh_hash = IrohHash::from_bytes(payload.iroh_blob_hash);
         let peer_id =
@@ -1406,6 +1434,20 @@ impl P2pNode {
             .download(iroh_hash, vec![peer_id])
             .await
             .map_err(|e| NetError::Transport(e.to_string()))?;
+
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(offer) = guard.incoming_offers.get(file_id) {
+                if offer.status == WireTransferStatus::Cancelled {
+                    return Err(NetError::InvalidStateTransition("transfer cancelled"));
+                }
+                if offer.status == WireTransferStatus::Paused {
+                    return Err(NetError::InvalidStateTransition("transfer paused"));
+                }
+            }
+            guard.transfer_progress.insert(*file_id, 80);
+        }
+        self.state_dirty.store(true, Ordering::Release);
 
         let file_id_hex = hex::encode(file_id);
         let blob_rel = format!("blobs/{file_id_hex}.vaultblob");
@@ -1460,7 +1502,9 @@ impl P2pNode {
             if let Some(offer) = guard.incoming_offers.get_mut(file_id) {
                 offer.status = WireTransferStatus::Seeding;
             }
+            guard.transfer_progress.insert(*file_id, 100);
         }
+        self.state_dirty.store(true, Ordering::Release);
 
         if let Some((_, addr)) = peer_addr_opt {
             let _ = self
@@ -1555,6 +1599,240 @@ impl P2pNode {
         Ok(written)
     }
 
+    /// Pauses an active or pending outgoing/incoming transfer and notifies the peer best-effort.
+    pub async fn pause_transfer(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+    ) -> Result<WireTransferStatus, NetError> {
+        let notify_target = {
+            let mut guard = self.state.lock().await;
+            let mut notify_peer: Option<[u8; 32]> = None;
+            let mut found = false;
+            if let Some(o) = guard.outgoing_offers.get_mut(file_id) {
+                if matches!(
+                    o.status,
+                    WireTransferStatus::Standby
+                        | WireTransferStatus::Accepted
+                        | WireTransferStatus::Downloading
+                ) {
+                    o.status = WireTransferStatus::Paused;
+                    notify_peer = Some(o.peer_node_id);
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_offers.get_mut(file_id) {
+                    if matches!(
+                        o.status,
+                        WireTransferStatus::Standby
+                            | WireTransferStatus::Accepted
+                            | WireTransferStatus::Downloading
+                    ) {
+                        o.status = WireTransferStatus::Paused;
+                        notify_peer = Some(o.peer_node_id);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_group_offers.get_mut(file_id) {
+                    if matches!(
+                        o.status,
+                        WireTransferStatus::Standby
+                            | WireTransferStatus::Accepted
+                            | WireTransferStatus::Downloading
+                    ) {
+                        o.status = WireTransferStatus::Paused;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return Err(NetError::OfferNotFound);
+            }
+            notify_peer.map(|pid| (pid, guard.contacts.get(&pid).cloned()))
+        };
+        self.state_dirty.store(true, Ordering::Release);
+        if let Some((_, Some(contact))) = notify_target {
+            if let Ok(addr) =
+                build_endpoint_addr(contact.node_id, &contact.direct_addrs, contact.relay_url.as_deref())
+            {
+                let _ = self
+                    .send_best_effort_status(
+                        addr,
+                        &contact.sign_pubkey,
+                        *file_id,
+                        EnvelopePayload::TransferStatusUpdate(TransferStatusUpdatePayload {
+                            file_id: *file_id,
+                            status: WireTransferStatus::Paused,
+                        }),
+                    )
+                    .await;
+            }
+        }
+        Ok(WireTransferStatus::Paused)
+    }
+
+    /// Resumes a paused outgoing or incoming transfer back to `Standby` and notifies the peer best-effort.
+    pub async fn resume_transfer(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+    ) -> Result<WireTransferStatus, NetError> {
+        let notify_target = {
+            let mut guard = self.state.lock().await;
+            let mut notify_peer: Option<[u8; 32]> = None;
+            let mut found = false;
+            if let Some(o) = guard.outgoing_offers.get_mut(file_id) {
+                if o.status == WireTransferStatus::Paused {
+                    o.status = WireTransferStatus::Standby;
+                    notify_peer = Some(o.peer_node_id);
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_offers.get_mut(file_id) {
+                    if o.status == WireTransferStatus::Paused {
+                        o.status = WireTransferStatus::Standby;
+                        notify_peer = Some(o.peer_node_id);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_group_offers.get_mut(file_id) {
+                    if o.status == WireTransferStatus::Paused {
+                        o.status = WireTransferStatus::Standby;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return Err(NetError::OfferNotFound);
+            }
+            notify_peer.map(|pid| (pid, guard.contacts.get(&pid).cloned()))
+        };
+        self.state_dirty.store(true, Ordering::Release);
+        if let Some((_, Some(contact))) = notify_target {
+            if let Ok(addr) =
+                build_endpoint_addr(contact.node_id, &contact.direct_addrs, contact.relay_url.as_deref())
+            {
+                let _ = self
+                    .send_best_effort_status(
+                        addr,
+                        &contact.sign_pubkey,
+                        *file_id,
+                        EnvelopePayload::TransferStatusUpdate(TransferStatusUpdatePayload {
+                            file_id: *file_id,
+                            status: WireTransferStatus::Standby,
+                        }),
+                    )
+                    .await;
+            }
+        }
+        Ok(WireTransferStatus::Standby)
+    }
+
+    /// Cancels/stops an outgoing or incoming transfer and notifies the peer best-effort.
+    pub async fn cancel_transfer(
+        &self,
+        file_id: &[u8; FILE_ID_LEN],
+    ) -> Result<WireTransferStatus, NetError> {
+        let notify_target = {
+            let mut guard = self.state.lock().await;
+            let mut notify_peer: Option<[u8; 32]> = None;
+            let mut found = false;
+            if let Some(o) = guard.outgoing_offers.get_mut(file_id) {
+                if !matches!(
+                    o.status,
+                    WireTransferStatus::Seeding
+                        | WireTransferStatus::Rejected
+                        | WireTransferStatus::Cancelled
+                ) {
+                    o.status = WireTransferStatus::Cancelled;
+                    notify_peer = Some(o.peer_node_id);
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_offers.get_mut(file_id) {
+                    if !matches!(
+                        o.status,
+                        WireTransferStatus::Seeding
+                            | WireTransferStatus::Rejected
+                            | WireTransferStatus::Cancelled
+                    ) {
+                        o.status = WireTransferStatus::Cancelled;
+                        notify_peer = Some(o.peer_node_id);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                if let Some(o) = guard.incoming_group_offers.get_mut(file_id) {
+                    if !matches!(
+                        o.status,
+                        WireTransferStatus::Seeding
+                            | WireTransferStatus::Rejected
+                            | WireTransferStatus::Cancelled
+                    ) {
+                        o.status = WireTransferStatus::Cancelled;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return Err(NetError::OfferNotFound);
+            }
+            guard.transfer_progress.insert(*file_id, 0);
+            notify_peer.map(|pid| (pid, guard.contacts.get(&pid).cloned()))
+        };
+        self.state_dirty.store(true, Ordering::Release);
+        if let Some((_, Some(contact))) = notify_target {
+            if let Ok(addr) =
+                build_endpoint_addr(contact.node_id, &contact.direct_addrs, contact.relay_url.as_deref())
+            {
+                let _ = self
+                    .send_best_effort_status(
+                        addr,
+                        &contact.sign_pubkey,
+                        *file_id,
+                        EnvelopePayload::TransferStatusUpdate(TransferStatusUpdatePayload {
+                            file_id: *file_id,
+                            status: WireTransferStatus::Cancelled,
+                        }),
+                    )
+                    .await;
+            }
+        }
+        Ok(WireTransferStatus::Cancelled)
+    }
+
+    /// Permanently deletes a stored `.vaultblob` file and its encrypted metadata entry.
+    pub async fn delete_vault_file(&self, file_id: &[u8; FILE_ID_LEN]) -> Result<(), NetError> {
+        let blob_rel = {
+            let mut guard = self.state.lock().await;
+            let rec = guard
+                .metadata
+                .remove(file_id)
+                .ok_or(NetError::OfferNotFound)?;
+            guard.metadata.save(&self.keys.vault_db_key)?;
+            guard.incoming_offers.remove(file_id);
+            guard.incoming_group_offers.remove(file_id);
+            guard.outgoing_offers.remove(file_id);
+            guard.group_seeders.remove(file_id);
+            guard.transfer_progress.remove(file_id);
+            rec.blob_path_rel
+        };
+        let safe_rel = validate_blob_path_rel(&blob_rel)?;
+        let state_dir = self.blobs_dir.parent().unwrap_or_else(|| Path::new("."));
+        let full_path = state_dir.join(safe_rel);
+        if full_path.exists() {
+            let _ = std::fs::remove_file(&full_path);
+        }
+        self.state_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Lists all tracked incoming (1v1 + group) and outgoing transfers.
     pub async fn list_transfers(&self) -> Vec<TransferSummary> {
         let guard = self.state.lock().await;
@@ -1563,6 +1841,19 @@ impl P2pNode {
                 + guard.incoming_group_offers.len()
                 + guard.outgoing_offers.len(),
         );
+        let progress_for = |file_id: &[u8; FILE_ID_LEN], status: WireTransferStatus| -> u8 {
+            if let Some(&p) = guard.transfer_progress.get(file_id) {
+                p
+            } else if status == WireTransferStatus::Seeding {
+                100
+            } else if status == WireTransferStatus::Downloading {
+                40
+            } else if status == WireTransferStatus::Accepted {
+                15
+            } else {
+                0
+            }
+        };
         for (&file_id, offer) in &guard.incoming_offers {
             out.push(TransferSummary {
                 file_id,
@@ -1570,6 +1861,7 @@ impl P2pNode {
                 group_id: offer.payload.group_id,
                 incoming: true,
                 status: offer.status,
+                progress_percent: progress_for(&file_id, offer.status),
                 plaintext_size: offer.payload.plaintext_size,
                 blob_size: offer.payload.blob_size,
                 vaultblob_blake3: offer.payload.vaultblob_blake3,
@@ -1582,6 +1874,7 @@ impl P2pNode {
                 group_id: Some(offer.payload.group_id),
                 incoming: true,
                 status: offer.status,
+                progress_percent: progress_for(&file_id, offer.status),
                 plaintext_size: offer.payload.plaintext_size,
                 blob_size: offer.payload.blob_size,
                 vaultblob_blake3: offer.payload.vaultblob_blake3,
@@ -1594,6 +1887,7 @@ impl P2pNode {
                 group_id: offer.group_id,
                 incoming: false,
                 status: offer.status,
+                progress_percent: progress_for(&file_id, offer.status),
                 plaintext_size: offer.plaintext_size,
                 blob_size: offer.blob_size,
                 vaultblob_blake3: offer.vaultblob_blake3,

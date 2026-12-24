@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-/// Public identity of the local P2PVault node (mirrors Rust `VaultIdentityDto`).
+/// Public identity of the local PeerPipe node (mirrors Rust `VaultIdentityDto`).
 class VaultIdentity {
   const VaultIdentity({
     required this.nodeId,
@@ -99,8 +99,10 @@ enum TransferStatus {
   standby,
   accepted,
   downloading,
+  paused,
   seeding,
-  rejected;
+  rejected,
+  cancelled;
 
   String get label {
     switch (this) {
@@ -110,10 +112,14 @@ enum TransferStatus {
         return 'Accettato';
       case TransferStatus.downloading:
         return 'In download';
+      case TransferStatus.paused:
+        return 'In pausa';
       case TransferStatus.seeding:
         return 'Seeding';
       case TransferStatus.rejected:
         return 'Rifiutato';
+      case TransferStatus.cancelled:
+        return 'Annullato';
     }
   }
 
@@ -125,12 +131,16 @@ enum TransferStatus {
         return TransferStatus.accepted;
       case 'downloading':
         return TransferStatus.downloading;
+      case 'paused':
+        return TransferStatus.paused;
       case 'seeding':
       case 'complete':
         return TransferStatus.seeding;
       case 'rejected':
       case 'failed':
         return TransferStatus.rejected;
+      case 'cancelled':
+        return TransferStatus.cancelled;
       default:
         return TransferStatus.standby;
     }

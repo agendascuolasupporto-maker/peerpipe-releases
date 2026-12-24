@@ -1,0 +1,47 @@
+---
+const pillars = [
+  {
+    tag: "DERIVAZIONE CHIAVE",
+    title: "Argon2id",
+    body: "La password o il PIN di abbinamento vengono trasformati in chiave crittografica direttamente sul dispositivo, resistendo agli attacchi a forza bruta su GPU.",
+  },
+  {
+    tag: "CIFRATURA FLUSSO",
+    title: "XChaCha20-Poly1305",
+    body: "Ogni pacchetto è cifrato e autenticato localmente prima di toccare la scheda di rete. Qualsiasi manomissione lungo il percorso invalida immediatamente il blocco.",
+  },
+  {
+    tag: "ZERO SERVER DI STORAGE",
+    title: "Canale diretto P2P",
+    body: "I file passano direttamente da un dispositivo all'altro senza parcheggi temporanei nel cloud, limiti artificiali di dimensione o account da registrare.",
+  },
+];
+---
+
+<section id="architettura" aria-labelledby="architettura-title" class="border-b border-border py-12 md:py-16">
+  <div class="mx-auto max-w-6xl px-4 md:px-6">
+    <div class="max-w-2xl">
+      <p class="font-mono text-xs font-semibold uppercase tracking-wider text-accent">Architettura Zero-Knowledge</p>
+      <h2 id="architettura-title" class="mt-2 text-2xl font-bold tracking-tight text-text sm:text-3xl">Crittografia verificabile e portabilità totale</h2>
+      <p class="mt-3 text-base text-text-muted">Progettata per chi vuole trasferire documenti sensibili senza dipendere da piattaforme esterne né lasciare tracce sul sistema operativo.</p>
+    </div>
+    <div class="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
+      {pillars.map((item) => (
+        <article class="rounded-lg border border-border bg-surface p-6 shadow-card">
+          <p class="font-mono text-xs text-accent">{item.tag}</p>
+          <h3 class="mt-2 text-lg font-bold text-text">{item.title}</h3>
+          <p class="mt-2 text-sm leading-relaxed text-text-muted">{item.body}</p>
+        </article>
+      ))}
+    </div>
+    <div class="mt-6 rounded-lg border border-border-input bg-surface p-6 shadow-card">
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <p class="font-mono text-xs font-semibold text-success">MODALITÀ PORTABLE WINDOWS</p>
+          <p class="mt-1 text-base font-semibold text-text">Nessun permesso amministratore. Nessuna voce nel registro. Cancelli la cartella e sparisce tutto.</p>
+        </div>
+        <span class="shrink-0 self-start rounded-pill border border-border-input bg-bg px-3 py-1 font-mono text-xs text-accent sm:self-center">Zero residui di sistema</span>
+      </div>
+    </div>
+  </div>
+</section>

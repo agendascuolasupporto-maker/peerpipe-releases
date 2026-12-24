@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -13,6 +16,10 @@ val requestedAbis: List<String> = (project.findProperty("targetAbis") as? String
 val buildRustEnabled: Boolean =
     (project.findProperty("buildRust") as? String)?.equals("true", ignoreCase = true) == true
 
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) { FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) } }
+
 android {
     namespace = "com.p2pvault.p2pvault_app"
     compileSdk = flutter.compileSdkVersion
@@ -24,7 +31,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.p2pvault.p2pvault_app"
+        applicationId = "com.peerpipe.app"
         // StorageManager.openProxyFileDescriptor requires Android 8.0 (API 26)+.
         minSdk = maxOf(26, flutter.minSdkVersion)
         targetSdk = flutter.targetSdkVersion
@@ -56,10 +63,19 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            keyAlias = keystoreProperties.getProperty("keyAlias")
+            keyPassword = keystoreProperties.getProperty("keyPassword")
+            storeFile = keystoreProperties.getProperty("storeFile")?.let { p -> file(p) }
+            storePassword = keystoreProperties.getProperty("storePassword")
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
     }
 }

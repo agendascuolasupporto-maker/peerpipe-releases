@@ -1,6 +1,6 @@
 {
     "version":  "1.0.0",
-    "releasedAt":  "2026-12-23",
+    "releasedAt":  "2026-12-24",
     "platforms":  {
                       "windows":  {
                                       "label":  "Windows Portable (.exe)",

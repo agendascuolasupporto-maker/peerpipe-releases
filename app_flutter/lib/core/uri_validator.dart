@@ -1,4 +1,4 @@
-/// Validation result for a P2PVault invite link.
+/// Validation result for a PeerPipe invite link.
 class InviteUriValidation {
   const InviteUriValidation._({
     required this.isValid,

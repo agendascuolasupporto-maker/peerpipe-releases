@@ -119,6 +119,14 @@ abstract class VaultBridgeService {
 
   Future<TransferItem> rejectTransfer(String fileIdHex);
 
+  Future<TransferItem> pauseTransfer(String fileIdHex);
+
+  Future<TransferItem> resumeTransfer(String fileIdHex);
+
+  Future<TransferItem> cancelTransfer(String fileIdHex);
+
+  Future<void> deleteVaultFile(String fileIdHex);
+
   Future<List<VaultFileItem>> listVaultFiles({
     String? query,
     FileCategory category = FileCategory.all,
@@ -911,6 +919,56 @@ class LocalStateVaultBridgeService implements VaultBridgeService {
   }
 
   @override
+  Future<TransferItem> pauseTransfer(String fileIdHex) async {
+    _requireUnlocked();
+    final idx = _transfers.indexWhere((t) => t.fileIdHex == fileIdHex);
+    if (idx < 0) {
+      throw const VaultBridgeException('Trasferimento non trovato.');
+    }
+    final updated = _transfers[idx].copyWith(status: TransferStatus.paused);
+    _transfers[idx] = updated;
+    _emit(TransferUpdatedEvent(updated));
+    return updated;
+  }
+
+  @override
+  Future<TransferItem> resumeTransfer(String fileIdHex) async {
+    _requireUnlocked();
+    final idx = _transfers.indexWhere((t) => t.fileIdHex == fileIdHex);
+    if (idx < 0) {
+      throw const VaultBridgeException('Trasferimento non trovato.');
+    }
+    final updated = _transfers[idx].copyWith(status: TransferStatus.standby);
+    _transfers[idx] = updated;
+    _emit(TransferUpdatedEvent(updated));
+    return updated;
+  }
+
+  @override
+  Future<TransferItem> cancelTransfer(String fileIdHex) async {
+    _requireUnlocked();
+    final idx = _transfers.indexWhere((t) => t.fileIdHex == fileIdHex);
+    if (idx < 0) {
+      throw const VaultBridgeException('Trasferimento non trovato.');
+    }
+    final updated = _transfers[idx].copyWith(
+      status: TransferStatus.cancelled,
+      progressPercent: 0,
+      seederCount: 0,
+    );
+    _transfers[idx] = updated;
+    _emit(TransferUpdatedEvent(updated));
+    return updated;
+  }
+
+  @override
+  Future<void> deleteVaultFile(String fileIdHex) async {
+    _requireUnlocked();
+    _vaultFiles.removeWhere((f) => f.fileIdHex == fileIdHex);
+    _transfers.removeWhere((t) => t.fileIdHex == fileIdHex);
+  }
+
+  @override
   Future<List<VaultFileItem>> listVaultFiles({
     String? query,
     FileCategory category = FileCategory.all,
@@ -1306,6 +1364,33 @@ class FrbVaultBridgeService implements VaultBridgeService {
   }
 
   @override
+  Future<TransferItem> pauseTransfer(String fileIdHex) async {
+    final dto = await rust.pauseTransfer(fileIdHex: fileIdHex);
+    await _pollEvents();
+    return _mapTransfer(dto);
+  }
+
+  @override
+  Future<TransferItem> resumeTransfer(String fileIdHex) async {
+    final dto = await rust.resumeTransfer(fileIdHex: fileIdHex);
+    await _pollEvents();
+    return _mapTransfer(dto);
+  }
+
+  @override
+  Future<TransferItem> cancelTransfer(String fileIdHex) async {
+    final dto = await rust.cancelTransfer(fileIdHex: fileIdHex);
+    await _pollEvents();
+    return _mapTransfer(dto);
+  }
+
+  @override
+  Future<void> deleteVaultFile(String fileIdHex) async {
+    await rust.deleteVaultFile(fileIdHex: fileIdHex);
+    await _pollEvents();
+  }
+
+  @override
   Future<List<VaultFileItem>> listVaultFiles({
     String? query,
     FileCategory category = FileCategory.all,
@@ -1407,10 +1492,14 @@ class FrbVaultBridgeService implements VaultBridgeService {
         return TransferStatus.accepted;
       case rust.TransferStatusDto.downloading:
         return TransferStatus.downloading;
+      case rust.TransferStatusDto.paused:
+        return TransferStatus.paused;
       case rust.TransferStatusDto.seeding:
         return TransferStatus.seeding;
       case rust.TransferStatusDto.rejected:
         return TransferStatus.rejected;
+      case rust.TransferStatusDto.cancelled:
+        return TransferStatus.cancelled;
     }
   }
 

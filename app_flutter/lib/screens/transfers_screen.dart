@@ -174,10 +174,18 @@ class _TransfersScreenState extends State<TransfersScreen> {
     final incomingStandby =
         transfers.where((t) => t.isIncomingStandby).toList();
     final outgoingStandby = transfers
-        .where((t) => !t.isIncoming && t.status == TransferStatus.standby)
+        .where((t) =>
+            !t.isIncoming &&
+            (t.status == TransferStatus.standby ||
+                t.status == TransferStatus.paused))
         .toList();
-    final others =
-        transfers.where((t) => t.status != TransferStatus.standby).toList();
+    final others = transfers
+        .where((t) =>
+            !t.isIncomingStandby &&
+            !(!t.isIncoming &&
+                (t.status == TransferStatus.standby ||
+                    t.status == TransferStatus.paused)))
+        .toList();
 
     return Column(
       children: <Widget>[
@@ -220,6 +228,27 @@ class _TransfersScreenState extends State<TransfersScreen> {
             ],
           ),
         ),
+        if (c.busy)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const ClipRRect(
+                  borderRadius: BorderRadius.all(Radius.circular(6)),
+                  child: LinearProgressIndicator(minHeight: 6),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Operazione in corso (crittografia / trasferimento P2P)…',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+              ],
+            ),
+          ),
         Expanded(
           child: transfers.isEmpty
               ? Center(
@@ -433,9 +462,14 @@ class _TransferCard extends StatelessWidget {
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
               child: LinearProgressIndicator(
-                value: item.status == TransferStatus.rejected
-                    ? 0
-                    : (item.progressPercent.clamp(0, 100) / 100),
+                value: (item.status == TransferStatus.accepted ||
+                            item.status == TransferStatus.downloading) &&
+                        item.progressPercent == 0
+                    ? null
+                    : (item.status == TransferStatus.rejected ||
+                            item.status == TransferStatus.cancelled)
+                        ? 0
+                        : (item.progressPercent.clamp(0, 100) / 100),
                 minHeight: 6,
                 color: statusColor,
                 backgroundColor: scheme.surfaceContainerHighest,
@@ -465,6 +499,60 @@ class _TransferCard extends StatelessWidget {
                   ),
                 ],
               ),
+            ] else if (item.status == TransferStatus.paused) ...<Widget>[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  OutlinedButton.icon(
+                    key: Key('cancel_transfer_${item.fileIdHex}'),
+                    onPressed: controller.busy
+                        ? null
+                        : () => controller.cancelTransfer(item.fileIdHex),
+                    icon: const Icon(Icons.stop_rounded, size: 18),
+                    label: const Text('Ferma'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    key: Key('resume_transfer_${item.fileIdHex}'),
+                    onPressed: controller.busy
+                        ? null
+                        : () => controller.resumeTransfer(item.fileIdHex),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                    label: const Text('Riprendi'),
+                  ),
+                ],
+              ),
+            ] else if ((!item.isIncoming &&
+                    item.status == TransferStatus.standby) ||
+                item.status == TransferStatus.accepted ||
+                item.status == TransferStatus.downloading) ...<Widget>[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  OutlinedButton.icon(
+                    key: Key('pause_transfer_${item.fileIdHex}'),
+                    onPressed: controller.busy
+                        ? null
+                        : () => controller.pauseTransfer(item.fileIdHex),
+                    icon: const Icon(Icons.pause_rounded, size: 18),
+                    label: const Text('Pausa'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: Key('cancel_transfer_${item.fileIdHex}'),
+                    onPressed: controller.busy
+                        ? null
+                        : () => controller.cancelTransfer(item.fileIdHex),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: scheme.error,
+                    ),
+                    icon: const Icon(Icons.stop_rounded, size: 18),
+                    label: const Text('Ferma'),
+                  ),
+                ],
+              ),
             ],
           ],
         ),
@@ -480,9 +568,12 @@ class _TransferCard extends StatelessWidget {
         return const Color(0xFF0891B2);
       case TransferStatus.downloading:
         return scheme.primary;
+      case TransferStatus.paused:
+        return const Color(0xFF64748B);
       case TransferStatus.seeding:
         return const Color(0xFF059669);
       case TransferStatus.rejected:
+      case TransferStatus.cancelled:
         return scheme.error;
     }
   }

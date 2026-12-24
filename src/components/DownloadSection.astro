@@ -1,0 +1,72 @@
+---
+import type { ReleasesManifest } from '../lib/releases';
+import CopyHashButton from './CopyHashButton';
+
+interface Props {
+  manifest: ReleasesManifest;
+}
+
+const { manifest } = Astro.props;
+const { windows, android } = manifest.platforms;
+const psCommand = `Get-FileHash .\\${windows.fileName} -Algorithm SHA256`;
+---
+
+<section id="download" aria-labelledby="download-title" class="border-b border-border py-12 md:py-16">
+  <div class="mx-auto max-w-6xl px-4 md:px-6">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <p class="font-mono text-xs font-semibold uppercase tracking-wider text-accent">Centro Download</p>
+        <h2 id="download-title" class="mt-2 text-2xl font-bold tracking-tight text-text sm:text-3xl">Scarica e verifica l'impronta SHA-256</h2>
+      </div>
+      <p class="font-mono text-xs text-text-muted">Release v{manifest.version} · Pubblicata il {manifest.releasedAt}</p>
+    </div>
+    <div class="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <article id="download-windows" class="flex flex-col justify-between rounded-lg border border-border-input bg-surface p-6 shadow-card">
+        <div>
+          <div class="flex items-center justify-between gap-3">
+            <h3 class="text-xl font-bold text-text">{windows.label}</h3>
+            <span class="rounded-pill border border-border-input bg-bg px-3 py-1 font-mono text-xs text-accent">{windows.size}</span>
+          </div>
+          <p class="mt-2 text-sm text-text-muted">{windows.requirements}</p>
+          <div class="mt-4 rounded-md border border-border bg-bg p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-xs text-text-muted">SHA-256</span>
+              <CopyHashButton client:visible value={windows.sha256} label="Copia SHA-256" copiedLabel="Impronta SHA-256 per Windows copiata negli appunti" />
+            </div>
+            <p class="mt-2 break-all font-mono text-xs text-text">{windows.sha256}</p>
+          </div>
+          <div class="mt-3 rounded-md border border-border bg-bg p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-xs text-text-muted">Verifica PowerShell</span>
+              <CopyHashButton client:visible value={psCommand} label="Copia comando" copiedLabel="Comando PowerShell Get-FileHash copiato negli appunti" />
+            </div>
+            <pre tabindex="0" role="region" aria-label="Comando PowerShell verifica SHA-256" class="mt-2 overflow-x-auto rounded-sm border border-transparent px-1 py-1 font-mono text-xs text-success transition-colors duration-fast ease-standard focus-visible:border-border-input focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-bg"><code>{psCommand}</code></pre>
+          </div>
+        </div>
+        <div class="mt-6">
+          <a href={windows.url} download={windows.fileName} class="inline-flex w-full items-center justify-center rounded-md bg-accent px-6 py-3 text-sm font-bold text-on-accent shadow-pop transition-transform duration-fast ease-standard hover:-translate-y-0.5">Scarica Portable per Windows (.exe)</a>
+        </div>
+      </article>
+      <article id="download-android" class="flex flex-col justify-between rounded-lg border border-border bg-surface p-6 shadow-card">
+        <div>
+          <div class="flex items-center justify-between gap-3">
+            <h3 class="text-xl font-bold text-text">{android.label}</h3>
+            <span class="rounded-pill border border-border bg-bg px-3 py-1 font-mono text-xs text-text-muted">{android.size}</span>
+          </div>
+          <p class="mt-2 text-sm text-text-muted">{android.requirements}</p>
+          <div class="mt-4 rounded-md border border-border bg-bg p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-xs text-text-muted">SHA-256</span>
+              <CopyHashButton client:visible value={android.sha256} label="Copia SHA-256" copiedLabel="Impronta SHA-256 per Android copiata negli appunti" />
+            </div>
+            <p class="mt-2 break-all font-mono text-xs text-text">{android.sha256}</p>
+          </div>
+          <p class="mt-4 text-xs leading-relaxed text-text-muted">Confronta sempre l'impronta SHA-256 dopo il download prima di avviare l'installazione sul telefono.</p>
+        </div>
+        <div class="mt-6">
+          <a href={android.url} download={android.fileName} class="inline-flex w-full items-center justify-center rounded-md border border-border-input bg-bg px-6 py-3 text-sm font-bold text-text transition-colors duration-fast ease-standard hover:border-accent hover:text-accent">Scarica per Android (.apk)</a>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>

@@ -94,7 +94,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                         ),
                         const SizedBox(height: 18),
                         Text(
-                          isUnlock ? 'Sblocca P2PVault' : 'Benvenuto in P2PVault',
+                          isUnlock ? 'Sblocca PeerPipe' : 'Benvenuto in PeerPipe',
                           textAlign: TextAlign.center,
                           style: Theme.of(context)
                               .textTheme

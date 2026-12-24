@@ -33,9 +33,11 @@ pub enum TransferStatus {
     Standby,
     Accepted,
     Downloading,
+    Paused,
     Seeding,
     Complete,
     Rejected,
+    Cancelled,
     Failed,
 }
 

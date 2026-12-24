@@ -446,6 +446,42 @@ class VaultController extends ChangeNotifier {
     });
   }
 
+  Future<void> pauseTransfer(String fileIdHex) async {
+    await _runBusy(() async {
+      await _bridge.pauseTransfer(fileIdHex);
+      await refreshAll();
+      _statusMessage = 'Trasferimento messo in pausa.';
+      return true;
+    });
+  }
+
+  Future<void> resumeTransfer(String fileIdHex) async {
+    await _runBusy(() async {
+      await _bridge.resumeTransfer(fileIdHex);
+      await refreshAll();
+      _statusMessage = 'Trasferimento ripreso.';
+      return true;
+    });
+  }
+
+  Future<void> cancelTransfer(String fileIdHex) async {
+    await _runBusy(() async {
+      await _bridge.cancelTransfer(fileIdHex);
+      await refreshAll();
+      _statusMessage = 'Trasferimento annullato.';
+      return true;
+    });
+  }
+
+  Future<void> deleteVaultFile(String fileIdHex) async {
+    await _runBusy(() async {
+      await _bridge.deleteVaultFile(fileIdHex);
+      await refreshAll();
+      _statusMessage = 'File cifrato eliminato dal vault.';
+      return true;
+    });
+  }
+
   Future<String?> exportVaultFile({
     required String fileIdHex,
     required String destPath,
@@ -519,7 +555,8 @@ class VaultController extends ChangeNotifier {
         final wasAlreadyIncomingStandby =
             idx >= 0 && list[idx].isIncomingStandby;
         if (idx >= 0) {
-          list[idx] = transfer;
+          final prev = list[idx];
+          list[idx] = (transfer.senderNodeId == null && prev.senderNodeId != null) ? TransferItem(fileIdHex: transfer.fileIdHex, displayName: transfer.displayName, mimeType: transfer.mimeType, category: transfer.category, plaintextSize: transfer.plaintextSize, blobSize: transfer.blobSize, blobHashHex: transfer.blobHashHex, groupIdHex: transfer.groupIdHex ?? prev.groupIdHex, senderNodeId: prev.senderNodeId, isIncoming: transfer.isIncoming, status: transfer.status, seederCount: transfer.seederCount, progressPercent: transfer.progressPercent, createdAt: transfer.createdAt) : transfer;
         } else {
           list.insert(0, transfer);
         }

@@ -225,7 +225,7 @@ class NativeChannelService {
   }
 
   /// Returns a writable app-private directory for vault state storage.
-  /// Android: `context.filesDir/p2pvault_data`. Windows: `%LOCALAPPDATA%\P2PVault\vault`.
+  /// Android: `context.filesDir/p2pvault_data`. Windows: `%LOCALAPPDATA%\PeerPipe\vault`.
   Future<String?> getAppDataDir() async {
     try {
       final path = await _channel.invokeMethod<String>('getAppDataDir');

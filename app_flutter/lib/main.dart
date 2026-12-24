@@ -13,48 +13,52 @@ Future<void> main() async {
   await RustLib.init();
   final bridge = FrbVaultBridgeService();
   final nativeChannel = NativeChannelService();
-  final controller = VaultController(
-    bridge: bridge,
-    nativeChannel: nativeChannel,
-  );
+  final controller = VaultController(bridge: bridge, nativeChannel: nativeChannel);
   await controller.bootstrap();
   runApp(P2PVaultApp(controller: controller));
 }
 
-/// Root widget for P2PVault supporting mobile (Android) and desktop (Windows).
-///
-/// Accepts an injected [VaultController] so widget tests can supply
-/// [LocalStateVaultBridgeService] without loading the native Rust library.
-class P2PVaultApp extends StatelessWidget {
-  const P2PVaultApp({
-    super.key,
-    required this.controller,
-  });
-
+class P2PVaultApp extends StatefulWidget {
+  const P2PVaultApp({super.key, required this.controller});
   final VaultController controller;
+  @override
+  State<P2PVaultApp> createState() => _P2PVaultAppState();
+}
 
+class _P2PVaultAppState extends State<P2PVaultApp> {
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+  }
+  @override
+  void didUpdateWidget(covariant P2PVaultApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
+  }
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+  void _onControllerChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'P2PVault',
-      debugShowCheckedModeBanner: false,
-      theme: P2PVaultTheme.light(),
-      darkTheme: P2PVaultTheme.dark(),
-      themeMode: ThemeMode.system,
-      home: ListenableBuilder(
-        listenable: controller,
-        builder: (BuildContext context, _) {
-          if (controller.initializing) {
-            return const Scaffold(
-              body: Center(child: CircularProgressIndicator()),
-            );
-          }
-          if (!controller.isUnlocked) {
-            return OnboardingScreen(controller: controller);
-          }
-          return HomeShell(controller: controller);
-        },
-      ),
-    );
+    final Widget home;
+    if (widget.controller.initializing) {
+      home = const Scaffold(body: Center(child: CircularProgressIndicator()));
+    } else if (!widget.controller.isUnlocked) {
+      home = OnboardingScreen(controller: widget.controller);
+    } else {
+      home = HomeShell(controller: widget.controller);
+    }
+    return MaterialApp(title: 'PeerPipe', debugShowCheckedModeBanner: false, theme: P2PVaultTheme.light(), darkTheme: P2PVaultTheme.dark(), themeMode: ThemeMode.system, home: home);
   }
 }

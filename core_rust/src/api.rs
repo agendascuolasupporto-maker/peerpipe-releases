@@ -77,8 +77,10 @@ pub enum TransferStatusDto {
     Standby,
     Accepted,
     Downloading,
+    Paused,
     Seeding,
     Rejected,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -973,6 +975,73 @@ pub fn accept_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
     })
 }
 
+/// Pauses a pending or active transfer.
+pub fn pause_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
+    let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
+    with_runtime(|s| {
+        s.runtime
+            .block_on(s.node.pause_transfer(&file_id))
+            .map_err(|e| format!("pause_transfer failed: {e}"))?;
+        let transfers = s.runtime.block_on(s.node.list_transfers());
+        let item = transfers
+            .iter()
+            .find(|t| t.file_id == file_id)
+            .ok_or_else(|| "transfer not found".to_string())?;
+        let rec = s.runtime.block_on(s.node.get_vault_record(&file_id));
+        let dto = transfer_summary_to_dto(item, rec.as_ref(), 0);
+        push_event(BridgeEventDto::TransferUpdated(dto.clone()));
+        Ok(dto)
+    })
+}
+
+/// Resumes a paused transfer back to `Standby`.
+pub fn resume_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
+    let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
+    with_runtime(|s| {
+        s.runtime
+            .block_on(s.node.resume_transfer(&file_id))
+            .map_err(|e| format!("resume_transfer failed: {e}"))?;
+        let transfers = s.runtime.block_on(s.node.list_transfers());
+        let item = transfers
+            .iter()
+            .find(|t| t.file_id == file_id)
+            .ok_or_else(|| "transfer not found".to_string())?;
+        let rec = s.runtime.block_on(s.node.get_vault_record(&file_id));
+        let dto = transfer_summary_to_dto(item, rec.as_ref(), 0);
+        push_event(BridgeEventDto::TransferUpdated(dto.clone()));
+        Ok(dto)
+    })
+}
+
+/// Cancels/stops an active or pending transfer.
+pub fn cancel_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
+    let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
+    with_runtime(|s| {
+        s.runtime
+            .block_on(s.node.cancel_transfer(&file_id))
+            .map_err(|e| format!("cancel_transfer failed: {e}"))?;
+        let transfers = s.runtime.block_on(s.node.list_transfers());
+        let item = transfers
+            .iter()
+            .find(|t| t.file_id == file_id)
+            .ok_or_else(|| "transfer not found".to_string())?;
+        let rec = s.runtime.block_on(s.node.get_vault_record(&file_id));
+        let dto = transfer_summary_to_dto(item, rec.as_ref(), 0);
+        push_event(BridgeEventDto::TransferUpdated(dto.clone()));
+        Ok(dto)
+    })
+}
+
+/// Permanently deletes a stored `.vaultblob` file and its encrypted metadata entry.
+pub fn delete_vault_file(file_id_hex: String) -> Result<(), String> {
+    let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
+    with_runtime(|s| {
+        s.runtime
+            .block_on(s.node.delete_vault_file(&file_id))
+            .map_err(|e| format!("delete_vault_file failed: {e}"))
+    })
+}
+
 /// Rejects a `Standby` incoming offer (1v1 or group) without downloading any bytes.
 pub fn reject_transfer(file_id_hex: String) -> Result<TransferItemDto, String> {
     let file_id = validate_opaque_hex_id(&file_id_hex).map_err(|e| e.to_string())?;
@@ -1204,8 +1273,10 @@ fn wire_status_to_dto(status: WireTransferStatus) -> TransferStatusDto {
         WireTransferStatus::Standby => TransferStatusDto::Standby,
         WireTransferStatus::Accepted => TransferStatusDto::Accepted,
         WireTransferStatus::Downloading => TransferStatusDto::Downloading,
+        WireTransferStatus::Paused => TransferStatusDto::Paused,
         WireTransferStatus::Seeding => TransferStatusDto::Seeding,
         WireTransferStatus::Rejected => TransferStatusDto::Rejected,
+        WireTransferStatus::Cancelled => TransferStatusDto::Cancelled,
     }
 }
 
@@ -1214,8 +1285,10 @@ fn vault_status_to_dto(status: TransferStatus) -> TransferStatusDto {
         TransferStatus::Standby => TransferStatusDto::Standby,
         TransferStatus::Accepted => TransferStatusDto::Accepted,
         TransferStatus::Downloading => TransferStatusDto::Downloading,
+        TransferStatus::Paused => TransferStatusDto::Paused,
         TransferStatus::Seeding | TransferStatus::Complete => TransferStatusDto::Seeding,
         TransferStatus::Rejected | TransferStatus::Failed => TransferStatusDto::Rejected,
+        TransferStatus::Cancelled => TransferStatusDto::Cancelled,
     }
 }
 
@@ -1316,11 +1389,7 @@ fn transfer_summary_to_dto(
         is_incoming: t.incoming,
         status,
         seeder_count,
-        progress_percent: if status == TransferStatusDto::Seeding {
-            100
-        } else {
-            0
-        },
+        progress_percent: t.progress_percent,
         created_at,
     }
 }

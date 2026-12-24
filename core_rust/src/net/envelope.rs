@@ -35,8 +35,10 @@ pub enum WireTransferStatus {
     Standby,
     Accepted,
     Downloading,
+    Paused,
     Seeding,
     Rejected,
+    Cancelled,
 }
 
 impl From<WireTransferStatus> for TransferStatus {
@@ -45,8 +47,10 @@ impl From<WireTransferStatus> for TransferStatus {
             WireTransferStatus::Standby => Self::Standby,
             WireTransferStatus::Accepted => Self::Accepted,
             WireTransferStatus::Downloading => Self::Downloading,
+            WireTransferStatus::Paused => Self::Paused,
             WireTransferStatus::Seeding => Self::Seeding,
             WireTransferStatus::Rejected => Self::Rejected,
+            WireTransferStatus::Cancelled => Self::Cancelled,
         }
     }
 }
